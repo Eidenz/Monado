@@ -278,7 +278,7 @@ Compositor::setupBlitPipelines(openvr_logger &logger)
 	    NULL,                                    //
 	    &this->blit.descriptor_set_layout);      //
 	if (vk_result != VK_SUCCESS) {
-		VK_ERROR(vk, "vkCreateDescriptorSetLayout failed: %s", vk_result_string(vk_result));
+		VK_ERROR(vk, "vkCreateDescriptorSetLayout failed: %s", vk_str_result(vk_result));
 		return XRT_ERROR_VULKAN;
 	}
 	VK_NAME_DESCRIPTOR_SET_LAYOUT(vk, this->blit.descriptor_set_layout,
@@ -305,7 +305,7 @@ Compositor::setupBlitPipelines(openvr_logger &logger)
 	    NULL,                               // pAllocator
 	    &this->blit.pipeline_layout);       // pPipelineLayout
 	if (vk_result != VK_SUCCESS) {
-		VK_ERROR(vk, "vkCreatePipelineLayout failed: %s", vk_result_string(vk_result));
+		VK_ERROR(vk, "vkCreatePipelineLayout failed: %s", vk_str_result(vk_result));
 		return XRT_ERROR_VULKAN;
 	}
 	VK_NAME_PIPELINE_LAYOUT(vk, this->blit.pipeline_layout, "openvr_compositor_vulkan blit pipeline layout");
@@ -364,7 +364,7 @@ Compositor::setupBlitPipelines(openvr_logger &logger)
 	// Create the sampler used for the blit operation
 	vk_result = vk_create_sampler(this->vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &this->blit.sampler);
 	if (vk_result != VK_SUCCESS) {
-		OPENVR_LOG_ERROR(logger, "vk_create_sampler: %s", vk_result_string(vk_result));
+		OPENVR_LOG_ERROR(logger, "vk_create_sampler: %s", vk_str_result(vk_result));
 		return XRT_ERROR_VULKAN;
 	}
 	VK_NAME_SAMPLER(vk, this->blit.sampler, "OpenVR compositor blit source sampler");
@@ -372,7 +372,7 @@ Compositor::setupBlitPipelines(openvr_logger &logger)
 	vk_result = vk_create_descriptor_set(vk, this->blit.descriptor_pool, this->blit.descriptor_set_layout,
 	                                     &this->blit.descriptor_set);
 	if (vk_result != VK_SUCCESS) {
-		OPENVR_LOG_ERROR(logger, "vk_create_descriptor_set: %s", vk_result_string(vk_result));
+		OPENVR_LOG_ERROR(logger, "vk_create_descriptor_set: %s", vk_str_result(vk_result));
 		return XRT_ERROR_VULKAN;
 	}
 	VK_NAME_DESCRIPTOR_SET(vk, this->blit.descriptor_set, "OpenVR compositor blit descriptor set");
@@ -524,6 +524,7 @@ Compositor::transferAppImageToSwapchainImage(openvr_logger &logger,
                                              xrt_swapchain *xsc,
                                              uint32_t dst_index,
                                              vr::VRVulkanTextureData_t &texture_data,
+                                             uint32_t src_array_index,
                                              VkFormat storage_format,
                                              vr::EColorSpace color_space,
                                              const xrt_rect &rect)
@@ -592,7 +593,7 @@ Compositor::transferAppImageToSwapchainImage(openvr_logger &logger,
 	                },
 	            .fm_image =
 	                {
-	                    .base_array_layer = 0,
+	                    .base_array_layer = src_array_index,
 	                    .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
 	                    .image = src_image,
 	                },
@@ -637,7 +638,7 @@ Compositor::transferAppImageToSwapchainImage(openvr_logger &logger,
 		vk_result = vk_create_view(vk, src_image, VK_IMAGE_VIEW_TYPE_2D, src_format,
 		                           first_color_level_subresource_range, &src_view);
 		if (vk_result != VK_SUCCESS) {
-			OPENVR_LOG_ERROR(logger, "vk_create_view(src): %s", vk_result_string(vk_result));
+			OPENVR_LOG_ERROR(logger, "vk_create_view(src): %s", vk_str_result(vk_result));
 			cleanup();
 			return XRT_ERROR_VULKAN;
 		}
@@ -649,7 +650,7 @@ Compositor::transferAppImageToSwapchainImage(openvr_logger &logger,
 		    vk_create_view_usage(vk, dst_image, VK_IMAGE_VIEW_TYPE_2D, storage_format,
 		                         VK_IMAGE_USAGE_STORAGE_BIT, first_color_level_subresource_range, &target_view);
 		if (vk_result != VK_SUCCESS) {
-			OPENVR_LOG_ERROR(logger, "vk_create_view(dst): %s", vk_result_string(vk_result));
+			OPENVR_LOG_ERROR(logger, "vk_create_view(dst): %s", vk_str_result(vk_result));
 			cleanup();
 			return XRT_ERROR_VULKAN;
 		}
@@ -795,7 +796,7 @@ Compositor::transferAppImageToSwapchainImage(openvr_logger &logger,
 
 	if (vk_result != VK_SUCCESS) {
 		OPENVR_LOG_ERROR(logger, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s",
-		                 vk_result_string(vk_result));
+		                 vk_str_result(vk_result));
 		cleanup();
 		return XRT_ERROR_VULKAN;
 	}
@@ -808,13 +809,17 @@ vr::EVRCompositorError
 Compositor::submitVulkan(openvr_logger &logger,
                          vr::EVREye eye,
                          vr::VRVulkanTextureData_t &texture_data,
+                         uint32_t array_index,
                          vr::EColorSpace color_space,
                          const vr::VRTextureBounds_t &bounds)
 {
 	// @todo validate what parts of `texture_data` we need to validate and return InvalidTexture when invalid
 
-	OPENVR_LOG_TRACE(logger, "Submitting Vulkan texture for eye %d, image: %p, format: %d, color space: %d", eye,
-	                 (void *)texture_data.m_nImage, texture_data.m_nFormat, color_space);
+	OPENVR_LOG_TRACE(logger,
+	                 "Submitting Vulkan texture for eye %d, image: %p, format: %d, color space: %d, extents: "
+	                 "%dx%d, bounds: %fx%f,%fx%f",
+	                 eye, (void *)texture_data.m_nImage, texture_data.m_nFormat, color_space, texture_data.m_nWidth,
+	                 texture_data.m_nHeight, bounds.uMin, bounds.vMin, bounds.uMax, bounds.vMax);
 
 	if (this->active_compositor == nullptr) {
 		xrt_result_t xret = this->setupVulkanCompositor(logger, texture_data);
@@ -849,6 +854,11 @@ Compositor::submitVulkan(openvr_logger &logger,
 	        },
 	};
 
+	// Don't let 0 width submits cause problems
+	if (source_rect.extent.w == 0 || source_rect.extent.h == 0) {
+		return vr::EVRCompositorError::VRCompositorError_None;
+	}
+
 	// The storage format
 	const VkFormat storage_format =
 	    resolveSwapchainStorageFormat(static_cast<VkFormat>(texture_data.m_nFormat), swapchain_sample_format);
@@ -871,7 +881,7 @@ Compositor::submitVulkan(openvr_logger &logger,
 
 	xrt_result_t xret =
 	    cache.ensureSwapchain(this->active_compositor, storage_format, swapchain_sample_format,
-	                          source_rect.extent.w, source_rect.extent.h, swapchain_bits, swapchain_flags);
+	                          texture_data.m_nWidth, texture_data.m_nHeight, swapchain_bits, swapchain_flags);
 	if (xret != XRT_SUCCESS) {
 		OPENVR_LOG_ERROR_XRET(logger, "Failed to get swapchain for submitted texture", xret);
 		return xretToCompositorError(xret);
@@ -903,7 +913,7 @@ Compositor::submitVulkan(openvr_logger &logger,
 	}
 
 	// Copy the app texture into the swapchain image
-	xret = transferAppImageToSwapchainImage(logger, xsc, image_index, texture_data, storage_format,
+	xret = transferAppImageToSwapchainImage(logger, xsc, image_index, texture_data, array_index, storage_format,
 	                                        resolved_color_space, source_rect);
 	if (xret != XRT_SUCCESS) {
 		OPENVR_LOG_ERROR_XRET(logger, "Failed to blit app image to swapchain image", xret);
@@ -928,8 +938,8 @@ Compositor::submitVulkan(openvr_logger &logger,
 	            .xsc = nullptr,
 	            .swapchain_index = image_index,
 
-	            .width = static_cast<uint32_t>(source_rect.extent.w),
-	            .height = static_cast<uint32_t>(source_rect.extent.h),
+	            .width = cache.width,
+	            .height = cache.height,
 
 	            .bounds = full_swapchain_rect,
 	        },

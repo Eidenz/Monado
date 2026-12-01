@@ -16,10 +16,16 @@
 
 #include "vive/vive_common.h"
 
+#include "xrt/xrt_config_drivers.h"
+
 #include "vp2/vp2_hid.h"
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+#include "pimax_p2/pimax_p2.h"
+#endif
 
 #include "openvr_driver.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <memory>
@@ -149,10 +155,10 @@ protected:
 	inline static xrt_pose chaperone = XRT_POSE_IDENTITY;
 	//! Guards @ref chaperone: update_pose reads it on the driver's threads.
 	inline static std::mutex chaperone_mutex;
-	const InputClass *input_class;
+	const InputClass *input_class{nullptr};
 	std::string manufacturer;
 	std::string model;
-	float vsync_to_photon_ns{0.f};
+	std::atomic<time_duration_ns> vsync_to_photon_ns{0};
 	bool provides_battery_status{false};
 	bool charging{false};
 	float charge{1.0F};
@@ -164,6 +170,9 @@ protected:
 
 	virtual vr::ETrackedPropertyError
 	handle_property_write(const vr::PropertyWrite_t &prop);
+
+	void
+	set_input_class(const InputClass *input_class);
 
 private:
 	vr::ITrackedDeviceServerDriver *driver;
@@ -211,12 +220,26 @@ struct VivePro2Data
 	}
 };
 
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+struct PimaxData
+{
+	pimax_p2_device *dev{nullptr};
+
+	~PimaxData()
+	{
+		if (dev != nullptr) {
+			pimax_p2_destroy(dev);
+		}
+	}
+};
+#endif
+
 class HmdDevice : public Device
 {
 public:
 	VIVE_VARIANT variant{VIVE_UNKNOWN};
 	xrt_pose eye[2] = {XRT_POSE_IDENTITY, XRT_POSE_IDENTITY};
-	float ipd{0.063}; // meters
+	float lh_ipd{0.063}; // meters
 	struct Parts
 	{
 		xrt_hmd_parts base;
@@ -232,9 +255,18 @@ public:
 	// @todo Remove when clang-format is updated in CI
 	// clang-format off
 	struct VivePro2Data vp2{};
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+	struct PimaxData pimax{};
+#endif
 	// clang-format on
 
 	HmdDevice(const DeviceBuilder &builder);
+
+	float
+	getIpdM();
+
+	xrt_result_t
+	update_inputs();
 
 	xrt_result_t
 	get_tracked_pose(xrt_input_name name, uint64_t at_timestamp_ns, xrt_space_relation *out_relation) override;
@@ -259,12 +291,6 @@ public:
 	void
 	set_hmd_parts(std::unique_ptr<Parts> parts);
 
-	inline float
-	get_ipd() const
-	{
-		return ipd;
-	}
-
 	xrt_result_t
 	get_brightness(float *out_brightness);
 	xrt_result_t
@@ -276,8 +302,16 @@ public:
 	bool
 	init_vive_pro_2(struct xrt_prober *xp);
 
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+	bool
+	init_pimax(pimax_p2_device *pdev);
+#endif
+
 private:
 	std::unique_ptr<Parts> hmd_parts{nullptr};
+
+	void
+	set_hmd_class(const InputClass *hmd_class);
 
 	vr::ETrackedPropertyError
 	handle_property_write(const vr::PropertyWrite_t &prop) override;
@@ -322,9 +356,6 @@ public:
 
 	xrt_result_t
 	notify_chirality(bool has_chirality, xrt_hand chirality);
-
-	void
-	set_input_class(const InputClass *input_class);
 
 	//! Pre-initialize the haptic output so output_count is stable before IPC clients connect.
 	void

@@ -1,4 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -15,6 +16,7 @@
 #include "util/u_handles.h"
 #include "util/u_trace_marker.h"
 #include "util/u_debug.h"
+#include "xrt/xrt_compositor.h"
 
 #include "comp_vk_client.h"
 
@@ -81,7 +83,7 @@ submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer)
 	// Note we do not submit a fence here, it's not needed.
 	ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, cmd_buffer);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
+		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_str_result(ret), ret);
 		return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
 	}
 
@@ -114,7 +116,7 @@ setup_semaphore(struct client_vk_compositor *c)
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	ret = vk_create_timeline_semaphore_from_native(vk, handle, &semaphore);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkCreateSemaphore: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkCreateSemaphore: %s", vk_str_result(ret));
 		u_graphics_sync_unref(&handle);
 		xrt_compositor_semaphore_reference(&xcsem, NULL);
 		return XRT_ERROR_VULKAN;
@@ -187,7 +189,7 @@ submit_semaphore(struct client_vk_compositor *c, xrt_result_t *out_xret)
 	    &submit_info,          // pSubmits
 	    VK_NULL_HANDLE);       // fence
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkQueueSubmit: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkQueueSubmit: %s", vk_str_result(ret));
 		*out_xret = XRT_ERROR_VULKAN;
 		return true;
 	}
@@ -623,7 +625,7 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 		struct vk_bundle *vk = &c->vk;
 		VkResult ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, c->dcb);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
+			VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_str_result(ret), ret);
 			return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
 		}
 	}
@@ -674,6 +676,10 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	struct xrt_swapchain_create_info xinfo = *info;
 	xinfo.bits |= xsccp.extra_bits;
 
+	if (vk->features.image_tiling_control) {
+		xinfo.create |= XRT_SWAPCHAIN_CREATE_TILING_MAX_PERFORMANCE;
+	}
+
 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
 	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
 
@@ -707,6 +713,7 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i], &sc->mems[i]);
 
 		if (ret != VK_SUCCESS) {
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 
@@ -722,12 +729,14 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, flags, &sc->acquire[i]);
 		if (ret != VK_SUCCESS) {
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 		VK_NAME_COMMAND_BUFFER(vk, sc->acquire[i], "client_vk_swapchain acquire command buffer");
 		ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, flags, &sc->release[i]);
 		if (ret != VK_SUCCESS) {
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 		VK_NAME_COMMAND_BUFFER(vk, sc->release[i], "client_vk_swapchain release command buffer");
@@ -791,14 +800,16 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 
 		ret = vk->vkEndCommandBuffer(sc->acquire[i]);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
+			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_str_result(ret));
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 		ret = vk->vkEndCommandBuffer(sc->release[i]);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
+			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_str_result(ret));
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 	}
@@ -927,7 +938,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	ret = vk_cmd_pool_create_begin_insert_label_and_end_cmd_buffer_locked(
 	    vk, &c->pool, "vr-marker,frame_end,type,application", &c->dcb);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_str_result(ret));
 		goto err_pool;
 	}
 
@@ -962,7 +973,7 @@ client_vk_compositor_blit_to_swapchain(struct client_vk_compositor *c,
 
 	ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, 0, &cmd_buffer);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_create_and_begin_cmd_buffer_locked: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_create_and_begin_cmd_buffer_locked: %s", vk_str_result(ret));
 		vk_cmd_pool_unlock(&c->pool);
 		return XRT_ERROR_VULKAN;
 	}
@@ -991,7 +1002,7 @@ client_vk_compositor_blit_to_swapchain(struct client_vk_compositor *c,
 	vk_cmd_pool_unlock(&c->pool);
 
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_str_result(ret));
 		return XRT_ERROR_VULKAN;
 	}
 

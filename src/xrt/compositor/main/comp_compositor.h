@@ -118,6 +118,9 @@ struct comp_compositor
 	//! Duration of a frame at current refresh rate.
 	int64_t frame_interval_ns;
 
+	//! Compositor mode passed to the device when querying it, kept in sync with @ref frame_interval_ns.
+	struct xrt_device_compositor_mode xdev_compositor_mode;
+
 	//! Timestamp of last-rendered (immersive) frame.
 	int64_t last_frame_time_ns;
 
@@ -187,7 +190,7 @@ comp_compositor(struct xrt_compositor *xc)
  *
  * @relates comp_compositor
  */
-#define CVK_ERROR(C, FUNC, MSG, RET) COMP_ERROR(C, FUNC ": %s\n\t" MSG, vk_result_string(RET));
+#define CVK_ERROR(C, FUNC, MSG, RET) COMP_ERROR(C, FUNC ": %s\n\t" MSG, vk_str_result(RET));
 
 /*!
  * Spew level logging.

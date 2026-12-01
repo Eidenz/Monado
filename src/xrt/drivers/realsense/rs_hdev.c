@@ -32,6 +32,8 @@
 #include "util/u_sink.h"
 #include "util/u_config_json.h"
 #include "util/u_format.h"
+#include "util/u_frameserver.h"
+#include "util/u_tracking_origin.h"
 
 #include "tracking/t_tracking.h"
 
@@ -813,37 +815,43 @@ rs_source_from_xfs(struct xrt_fs *xfs)
 	return rs;
 }
 
-static bool
+static xrt_result_t
 rs_source_enumerate_modes(struct xrt_fs *xfs, struct xrt_fs_mode **out_modes, uint32_t *out_count)
 {
 	struct rs_source *rs = container_of(xfs, struct rs_source, xfs);
 	struct xrt_fs_mode *modes = U_TYPED_ARRAY_CALLOC(struct xrt_fs_mode, 1);
-	RS_ASSERT(modes != NULL, "Unable to calloc rs_source playback modes");
+	if (modes == NULL) {
+		RS_ERROR(rs, "Unable to calloc rs_source playback modes");
+		return XRT_ERROR_ALLOCATION;
+	}
 
 	//! @todo only exposing the one stream configuration the user provided through
 	//! the json configuration but we could show all possible stream setups.
-	modes[0] = (struct xrt_fs_mode){.width = rs->video_width,
-	                                .height = rs->video_height,
-	                                .format = rs->xrt_video_format,
-	                                //! @todo The stereo_format being NONE is incorrect but one that supports
-	                                //! frames in different memory regions does not exist yet.
-	                                .stereo_format = XRT_STEREO_FORMAT_NONE};
+	modes[0] = (struct xrt_fs_mode){
+	    .width = rs->video_width,
+	    .height = rs->video_height,
+	    .format = rs->xrt_video_format,
+	    //! @todo The stereo_format being NONE is incorrect but one that supports
+	    //! frames in different memory regions does not exist yet.
+	    .stereo_format = XRT_STEREO_FORMAT_NONE,
+	};
 
 	*out_modes = modes;
 	*out_count = 1;
 
-	return true;
+	return XRT_SUCCESS;
 }
 
-static bool
+static xrt_result_t
 rs_source_configure_capture(struct xrt_fs *xfs, struct xrt_fs_capture_parameters *cp)
 {
 	//! @todo implement
-	RS_ASSERT(false, "Not Implemented");
-	return false;
+	struct rs_source *rs = rs_source_from_xfs(xfs);
+	RS_WARN(rs, "Capture parameters is not implemented.");
+	return XRT_SUCCESS;
 }
 
-static bool
+static xrt_result_t
 rs_source_stream_stop(struct xrt_fs *xfs)
 {
 	struct rs_source *rs = rs_source_from_xfs(xfs);
@@ -851,17 +859,18 @@ rs_source_stream_stop(struct xrt_fs *xfs)
 		DO(rs2_pipeline_stop, rs->rsc.pipeline);
 		rs->is_running = false;
 	}
-	return true;
+	return XRT_SUCCESS;
 }
 
-static bool
-rs_source_is_running(struct xrt_fs *xfs)
+static xrt_result_t
+rs_source_is_running(struct xrt_fs *xfs, bool *out_is_running)
 {
 	struct rs_source *rs = rs_source_from_xfs(xfs);
-	return rs->is_running;
+	(*out_is_running) = rs->is_running;
+	return XRT_SUCCESS;
 }
 
-static bool
+static xrt_result_t
 rs_source_stream_start(struct xrt_fs *xfs,
                        struct xrt_frame_sink *xs,
                        enum xrt_fs_capture_type capture_type,
@@ -876,8 +885,8 @@ rs_source_stream_start(struct xrt_fs *xfs,
 		rs->out_sinks.cam_count = 1;
 		rs->out_sinks.cams[0] = xs;
 	} else {
-		RS_ASSERT(false, "Unsupported stream configuration xs=%p capture_type=%d", (void *)xs, capture_type);
-		return false;
+		RS_ERROR(rs, "Unsupported stream configuration xs=%p capture_type=%d", (void *)xs, capture_type);
+		return XRT_ERROR_INVALID_ARGUMENT;
 	}
 
 	struct rs_container *rsc = &rs->rsc;
@@ -889,10 +898,10 @@ rs_source_stream_start(struct xrt_fs *xfs,
 	}
 
 	rs->is_running = true;
-	return rs->is_running;
+	return XRT_SUCCESS;
 }
 
-static bool
+static xrt_result_t
 rs_source_slam_stream_start(struct xrt_fs *xfs, struct xrt_slam_sinks *sinks)
 {
 	struct rs_source *rs = rs_source_from_xfs(xfs);
@@ -1002,8 +1011,7 @@ rs_hdev_create(struct xrt_prober *xp, int device_idx)
 	snprintf(xd->str, XRT_DEVICE_NAME_LEN, "%s", RS_DEVICE_STR);
 	snprintf(xd->serial, XRT_DEVICE_NAME_LEN, "%s", RS_DEVICE_STR);
 
-	snprintf(xd->tracking_origin->name, XRT_TRACKING_NAME_LEN, "%s", RS_HOST_SLAM_TRACKER_STR);
-	xd->tracking_origin->type = XRT_TRACKING_TYPE_EXTERNAL_SLAM;
+	u_tracking_origin_init(xd->tracking_origin, XRT_TRACKING_TYPE_EXTERNAL_SLAM, "%s", RS_HOST_SLAM_TRACKER_STR);
 
 	xd->inputs[0].name = XRT_INPUT_GENERIC_TRACKER_POSE;
 
@@ -1042,6 +1050,7 @@ rs_source_create(struct xrt_frame_context *xfctx, int device_idx)
 
 	// Setup xrt_fs
 	struct xrt_fs *xfs = &rs->xfs;
+	u_frameserver_populate_function_pointers(xfs);
 	xfs->enumerate_modes = rs_source_enumerate_modes;
 	xfs->configure_capture = rs_source_configure_capture;
 	xfs->stream_start = rs_source_stream_start;

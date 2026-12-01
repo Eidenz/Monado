@@ -1,5 +1,5 @@
 // Copyright 2020, Collabora, Ltd.
-// Copyright 2024-2025, NVIDIA CORPORATION.
+// Copyright 2024-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -22,6 +22,7 @@
 
 #include "server/ipc_server_interface.h"
 
+#include "target_ipc_defaults.h"
 #include "target_lists.h"
 
 DEBUG_GET_ONCE_BOOL_OPTION(exit_on_disconnect, "IPC_EXIT_ON_DISCONNECT", false)
@@ -48,6 +49,8 @@ main(int argc, char *argv[])
 	            .open = U_DEBUG_GUI_OPEN_AUTO,
 	        },
 	    .exit_on_disconnect = debug_get_bool_option_exit_on_disconnect(),
+	    .socket_filename = XRT_IPC_MSG_SOCK_FILENAME,
+	    .pid_filename = XRT_IPC_SERVICE_PID_FILENAME,
 	};
 
 	int ret = ipc_server_main(argc, argv, &ismi);
