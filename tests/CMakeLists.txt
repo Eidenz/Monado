@@ -65,6 +65,9 @@ endif()
 if(TARGET ipc_server)
 	list(APPEND tests tests_ipc_thread_shutdown)
 endif()
+if(XRT_MODULE_CONSTELLATION_TRACKING)
+	list(APPEND tests tests_constellation_quaternion_manifold)
+endif()
 
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
@@ -107,6 +110,19 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 			t_ht_mercury_kine_lm_includes
 			t_ht_mercury
 			t_ht_mercury_kine_lm
+		)
+endif()
+
+if(XRT_MODULE_CONSTELLATION_TRACKING)
+	target_link_libraries(
+		tests_constellation_quaternion_manifold
+		PRIVATE
+			xrt-interfaces
+			xrt-external-bigceres
+			tracking-includes
+			aux_math
+			aux_tracking
+			Eigen3::Eigen
 		)
 endif()
 
