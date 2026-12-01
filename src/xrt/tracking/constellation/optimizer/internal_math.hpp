@@ -436,7 +436,12 @@ struct QuaternionManifoldFunctor
 		const Eigen::Map<const Eigen::Quaternion<T>> q_x(x);
 		Eigen::Map<Eigen::Vector3<T>> result(y_minus_x);
 
-		result = quat_ln_so3(Eigen::Quaternion<T>(q_x.conjugate() * q_y));
+		auto q_d = Eigen::Quaternion<T>(q_x.conjugate() * q_y);
+		if (q_d.w() < T(0)) {
+			q_d.coeffs() = -q_d.coeffs();
+		}
+
+		result = quat_ln_so3(q_d);
 		return true;
 	}
 };
