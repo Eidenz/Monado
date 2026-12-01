@@ -257,6 +257,8 @@ steamvr_fill_ht_roles(struct xrt_device *xdev)
 		return;
 	}
 
+	bool filled = false;
+
 	for (uint32_t i = 0; i < xdev->input_count; i++) {
 		const struct xrt_input *input = &xdev->inputs[i];
 		if (!input->active) {
@@ -267,12 +269,25 @@ steamvr_fill_ht_roles(struct xrt_device *xdev)
 		    steamvr_xsysd->static_roles.hand_tracking.conforming.left == NULL) {
 			SVR_INFO("Hotplugged '%s' fills the conforming.left hand-tracking role", xdev->str);
 			steamvr_xsysd->static_roles.hand_tracking.conforming.left = xdev;
+			filled = true;
 		}
 		if (input->name == XRT_INPUT_HT_CONFORMING_RIGHT &&
 		    steamvr_xsysd->static_roles.hand_tracking.conforming.right == NULL) {
 			SVR_INFO("Hotplugged '%s' fills the conforming.right hand-tracking role", xdev->str);
 			steamvr_xsysd->static_roles.hand_tracking.conforming.right = xdev;
+			filled = true;
 		}
+	}
+
+	/*
+	 * What the system supports is worked out from the roles once at boot
+	 * and told to apps when they connect. With no finger tracking device
+	 * on at boot it says no hand tracking, so correct it now that there is
+	 * one: apps started from here on get it, as they did when this was
+	 * read from the roles directly.
+	 */
+	if (filled && xdev->supported.hand_tracking) {
+		steamvr_xsysd->supported.hand_tracking = true;
 	}
 }
 
@@ -282,7 +297,14 @@ steamvr_on_device_added(struct xrt_device *xdev, void *userdata)
 {
 	struct xrt_space_overseer *xso = (struct xrt_space_overseer *)userdata;
 
-	xrt_result_t xret = xrt_space_overseer_add_device(xso, xdev);
+	// The space overseer only takes devices whose tracking origin it knows,
+	// a no-op for the lighthouse origin the headset brought in at boot.
+	xrt_result_t xret = xrt_space_overseer_add_tracking_origin(xso, xdev->tracking_origin);
+	if (xret != XRT_SUCCESS) {
+		SVR_ERROR("Failed to add the tracking origin of hotplugged device '%s'", xdev->str);
+	}
+
+	xret = xrt_space_overseer_add_device(xso, xdev);
 	if (xret != XRT_SUCCESS) {
 		SVR_ERROR("Failed to add hotplugged device '%s' to the space overseer", xdev->str);
 	}
