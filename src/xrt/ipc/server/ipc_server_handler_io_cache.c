@@ -205,7 +205,33 @@ ipc_handle_io_cache_create_space(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 
-	return ipc_server_objects_get_xspc_id_or_add(ics, xs, out_space_id);
+	uint32_t space_id = UINT32_MAX;
+	xret = ipc_server_objects_get_xspc_id_or_add(ics, xs, &space_id);
+
+	// Tracking the space grabs a reference, or it errors and we don't want to keep it around.
+	xrt_space_reference(&xs, NULL);
+
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+
+	/*
+	 * Controller freeze (fork): action pose spaces are created through
+	 * here, tag the ones on a hand controller like space_create_pose does.
+	 */
+	struct xrt_system_devices *xsysd = ics->server->xsysd;
+	struct xrt_device *xdev = NULL;
+	for (uint32_t i = 0; i < XRT_SYSTEM_MAX_DEVICES && i < xsysd->static_xdev_count; i++) {
+		if (xsysd->static_xdevs[i] != NULL && xsysd->static_xdevs[i]->id.val == device_id->val) {
+			xdev = xsysd->static_xdevs[i];
+			break;
+		}
+	}
+	ipc_server_client_tag_pose_space(ics, space_id, xdev, name);
+
+	*out_space_id = space_id;
+
+	return XRT_SUCCESS;
 }
 
 xrt_result_t

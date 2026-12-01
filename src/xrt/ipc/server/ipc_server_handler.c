@@ -72,6 +72,23 @@ is_controller_pose_space(struct xrt_device *xdev, enum xrt_input_name name)
 	       xdev->device_type == XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
 }
 
+void
+ipc_server_client_tag_pose_space(volatile struct ipc_client_state *ics,
+                                 uint32_t space_id,
+                                 struct xrt_device *xdev,
+                                 enum xrt_input_name name)
+{
+	if (space_id >= IPC_MAX_CLIENT_SPACES) {
+		return;
+	}
+
+	// Only this client's own per-client thread touches these arrays. Reset the
+	// snapshot epoch in case this slot was just reused by a different space.
+	struct ipc_client_state *ncs = (struct ipc_client_state *)ics;
+	ncs->space_is_controller_pose[space_id] = is_controller_pose_space(xdev, name);
+	ncs->space_freeze_epoch[space_id] = 0;
+}
+
 /*!
  * NemuriXR controller-freeze: if this client has its controllers frozen and the
  * given space is a tagged hand-controller pose space, hold @p out_relation at the
@@ -697,14 +714,8 @@ ipc_handle_space_create_pose(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 
-	// NemuriXR controller-freeze: remember whether this pose space is a hand
-	// controller, so locate can hold it still when this client is frozen. Reset
-	// the snapshot epoch in case this slot was just reused by a different space.
-	if (space_id < IPC_MAX_CLIENT_SPACES) {
-		struct ipc_client_state *ncs = (struct ipc_client_state *)ics;
-		ncs->space_is_controller_pose[space_id] = is_controller_pose_space(xdev, name);
-		ncs->space_freeze_epoch[space_id] = 0;
-	}
+	// NemuriXR controller-freeze: remember whether this is a hand controller.
+	ipc_server_client_tag_pose_space(ics, space_id, xdev, name);
 
 	*out_space_id = space_id;
 

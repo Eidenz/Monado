@@ -568,6 +568,20 @@ xrt_result_t
 ipc_server_set_client_controller_freeze(struct ipc_server *s, uint32_t client_id, bool freeze);
 
 /*!
+ * Controller freeze: remember whether the pose space this client just created
+ * is a hand controller's, so locating it can hold it still while the client is
+ * frozen. To be called by every handler that creates a device pose space, from
+ * the per client thread. A NULL @p xdev tags the space as not a controller.
+ *
+ * @ingroup ipc_server
+ */
+void
+ipc_server_client_tag_pose_space(volatile struct ipc_client_state *ics,
+                                 uint32_t space_id,
+                                 struct xrt_device *xdev,
+                                 enum xrt_input_name name);
+
+/*!
  * Get the session running state for this client.
  *
  * @ingroup ipc_server
