@@ -12,6 +12,8 @@
 
 #include "glue/g_io_cache.hpp"
 
+#include <mutex>
+
 
 class IoCache : public xrt::util::IoCacheBase<IoCache>
 {
@@ -42,7 +44,22 @@ public: // Methods
 	destroyIoCache(struct xrt_io_cache *xic);
 
 
+private: // Methods
+	/*!
+	 * Device hotplug (fork): the generation handed out for the given layout
+	 * signature, a new one whenever the signature differs from the last one
+	 * seen. Upstream uses the roles generation as is, which misses devices
+	 * that are appended without any role changing hands (a tracker).
+	 */
+	uint64_t
+	generationForSignature(uint64_t signature);
+
 private: // Members
 	struct xrt_system_devices *mSystemDevices{nullptr};
 	struct xrt_space_overseer *mXso{nullptr};
+
+	//! Guards the two fields below.
+	std::mutex mGenerationMutex;
+	uint64_t mGeneration{0};
+	uint64_t mSignature{0};
 };

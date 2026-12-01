@@ -1425,15 +1425,22 @@ session_sync_io_cache_locked(struct oxr_logger *log,
 		return sync_ret;
 	}
 
+	/*
+	 * Device hotplug (fork): our caller may already have flagged a change,
+	 * for the roles or for a hotplugged device, and this second rebind
+	 * reports none since the profiles were updated by then. Keep the flag.
+	 */
+	bool rebind_changed = false;
 	sync_ret = session_update_action_bindings( //
 	    log,                                   //
 	    inst,                                  //
 	    sess_context,                          //
 	    roles,                                 //
-	    out_interaction_profile_changed);      //
+	    &rebind_changed);                      //
 	if (sync_ret != XR_SUCCESS) {
 		return sync_ret;
 	}
+	*out_interaction_profile_changed = *out_interaction_profile_changed || rebind_changed;
 
 	// If the layout changed yet again, the next xrSyncActions recreates it.
 	return oxr_io_cache_sync(log, &sess_context->io_cache, &io_cache_stale);

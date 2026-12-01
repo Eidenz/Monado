@@ -14,6 +14,7 @@ set(tests
     tests_glue_traits
     tests_history_buf
     tests_id_ringbuffer
+    tests_io_cache_hotplug
     tests_json
     tests_lowpass_float
     tests_lowpass_integer
@@ -92,6 +93,7 @@ target_link_libraries(tests_quatexpmap PRIVATE xrt-external-tinyceres aux_math)
 target_link_libraries(tests_rational PRIVATE aux_math)
 target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_relation_history PRIVATE aux_math)
+target_link_libraries(tests_io_cache_hotplug PRIVATE xrt-interfaces base)
 target_link_libraries(tests_sink_bridge PRIVATE base_sinks)
 target_link_libraries(tests_space_overseer PRIVATE xrt-interfaces base)
 target_link_libraries(tests_tracking_origin PRIVATE xrt-interfaces)
