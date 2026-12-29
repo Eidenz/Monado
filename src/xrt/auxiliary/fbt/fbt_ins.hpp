@@ -176,12 +176,19 @@ public:
 	double
 	innovation(double t, const Vec3 &p) const;
 
+	/*!
+	 * @param turn  How the given position moves with our own rotation, for
+	 *              positions that were worked out from it.
+	 */
 	void
-	correct_position(const Vec3 &p, double sigma);
+	correct_position(const Vec3 &p, double sigma, const Mat3 &turn);
 	void
 	correct_velocity(const Vec3 &v, double sigma);
+	//! Take over a rotation, while there are no samples.
 	void
-	correct_rotation(const Quat &q, double sigma);
+	set_rotation(const Quat &q, const Vec3 &w);
+	void
+	stop_moving();
 	void
 	clamp_height(double floor);
 	void
@@ -233,7 +240,7 @@ private:
 	void
 	propagate(double dt, const Vec3 &acc, const Vec3 &gyr);
 	void
-	correct(int block, const Vec3 &residual, double sigma, double since);
+	correct(const Eigen::Matrix<double, 3, 15> &h, const Vec3 &residual, double sigma, double since);
 	bool
 	past_at(double at, Past &out) const;
 	bool

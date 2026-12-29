@@ -326,7 +326,8 @@ BodyEstimation::follow_switches(int64_t now_ns)
 		enabled = want_enabled;
 		BODY_INFO("Tracker estimation: %s", enabled ? "on" : "off");
 		if (enabled && !estimator) {
-			estimator = std::make_unique<Estimator>(make_config(log_level), true);
+			config = make_config(log_level);
+			estimator = std::make_unique<Estimator>(config, true);
 			known.fill({});
 			last_state.fill(State::NONE);
 			next_refresh_ns = 0;
@@ -479,6 +480,8 @@ BodyEstimation::hand_out(int64_t now_ns)
 		}
 		dev->estimation_armed.store(enabled && (standing_in || est.state == State::READY),
 		                            std::memory_order_relaxed);
+		dev->jump_guard.store(enabled && config.guard && est.state == State::READY ? float(config.guard_jump_m) : 0.f,
+		                      std::memory_order_relaxed);
 		u_tracker_estimation_set_state(dev, enabled ? u_tracker_estimation_state(est.state)
 		                                            : U_TRACKER_ESTIMATION_NONE);
 

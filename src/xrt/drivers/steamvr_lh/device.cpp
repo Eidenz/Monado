@@ -13,6 +13,7 @@
 #include "math/m_predict.h"
 #include "math/m_relation_history.h"
 #include "math/m_space.h"
+#include "math/m_vec3.h"
 
 #include "os/os_time.h"
 
@@ -1629,6 +1630,26 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 
 	std::lock_guard lk(dark_mutex);
 	sensor_offset = local;
+	if (const float limit = jump_guard.load(std::memory_order_relaxed); limit > 0 && !easing_active) {
+		// Jumped: give the estimation the few milliseconds it needs to decide.
+		int64_t latest_ts = 0;
+		xrt_space_relation latest = {};
+		if (m_relation_history_get_latest(relation_hist, &latest_ts, &latest) && ts > latest_ts &&
+		    ts - latest_ts < 50 * U_TIME_1MS_IN_NS) {
+			const xrt_vec3 moved = m_vec3_sub(relation.pose.position, latest.pose.position);
+			const float dt = time_ns_to_s(ts - latest_ts);
+			const xrt_vec3 off = m_vec3_sub(moved, m_vec3_mul_scalar(latest.linear_velocity, dt));
+			if (m_vec3_len(off) > limit + 40.f * dt * dt) {
+				if (held_back_since == 0) {
+					held_back_since = ts;
+				}
+				if (ts - held_back_since < 12 * U_TIME_1MS_IN_NS) {
+					return;
+				}
+			}
+		}
+		held_back_since = 0;
+	}
 	if (easing_active) {
 		using namespace xrt::auxiliary::fbt;
 		// The easing is about the sensor, the pose is where the device's origin is.

@@ -67,7 +67,8 @@ Config::set(const std::string &name, double value)
 	    {"settle_s", &settle_s},
 	    {"confirm_s", &confirm_s},
 	    {"confirm_far_s", &confirm_far_s},
-	    {"far_m", &far_m},
+	    {"confirm_guard_s", &confirm_guard_s},
+	    {"near_m", &near_m},
 	    {"blend_speed", &blend_speed},
 	    {"blend_min_s", &blend_min_s},
 	    {"blend_max_s", &blend_max_s},
@@ -306,22 +307,23 @@ Estimator::on_pose(const PoseEvent &ev)
 			d.return_since = 0;
 			if (!imu_live(d, now) && ev.track == Track::DEGRADED) {
 				// Without our own samples the driver's rotation has to do.
-				d.ins.correct_rotation(ev.q, 0.01);
-				d.ins.w = ev.w;
+				d.ins.set_rotation(ev.q, ev.w);
 			}
 			return;
 		}
-		// Back in sight, but the first poses are often still settling.
-		const double off = (ev.p + ev.v * (d.ins.t - t) - d.ins.p).norm();
-		const double far = std::max(config.far_m, 4 * d.out.sigma);
+		// Back in sight, but the first poses are often still settling, and
+		// a reflection claims to be tracked as well.
 		if (d.return_since == 0) {
 			d.return_since = now;
-			d.last_far = off > far ? now : 0;
-		} else if (off > far) {
-			d.last_far = now;
+			d.sense_since = 0;
 		}
-		const double wait = d.last_far > 0 && now - d.last_far < 0.02 ? config.confirm_far_s : config.confirm_s;
-		if (now - d.return_since >= wait) {
+		if (!makes_sense(ev.dev, ev, now)) {
+			d.sense_since = 0;
+		} else if (d.sense_since == 0) {
+			d.sense_since = now;
+		}
+		const double limit = d.by_guard ? config.confirm_guard_s : config.confirm_far_s;
+		if ((d.sense_since > 0 && now - d.sense_since >= config.confirm_s) || now - d.return_since >= limit) {
 			show(ev.dev, now, true);
 		}
 		return;
@@ -329,7 +331,7 @@ Estimator::on_pose(const PoseEvent &ev)
 
 	if (ev.track != Track::OK) {
 		d.calibration.gap();
-		hide(ev.dev, now);
+		hide(ev.dev, now, false);
 		return;
 	}
 
@@ -353,8 +355,7 @@ Estimator::on_pose(const PoseEvent &ev)
 	const double jump = d.ins.innovation(t, ev.p);
 	if (config.guard && d.out.state == State::READY && jump > config.guard_jump_m + 4 * d.ins.position_sigma()) {
 		d.guards++;
-		hide(ev.dev, now);
-		d.return_since = now;
+		hide(ev.dev, now, true);
 		return;
 	}
 	if (jump > 0.10) {
@@ -365,8 +366,28 @@ Estimator::on_pose(const PoseEvent &ev)
 	d.ins.correct_pose(t, ev.q, ev.p);
 }
 
+bool
+Estimator::makes_sense(int dev, const PoseEvent &ev, double now)
+{
+	const Device &d = devices[size_t(dev)];
+	const Vec3 est = d.ins.p + d.ins.v * std::clamp(seconds(ev.t_ns) - d.ins.t, -0.03, 0.03);
+	const double off = (ev.p - est).norm();
+	if (off < config.near_m) {
+		return true;
+	}
+	Vec3 body;
+	double sigma = 0;
+	if (!predict(dev, now, true, body, sigma, nullptr)) {
+		// Nobody to ask. Shortly after hiding the estimate can't be that wrong.
+		return off < 0.35;
+	}
+	// The one that suits the body better, in doubt the driver.
+	const double driver_off = (ev.p - body).norm();
+	return driver_off < 1.5 * sigma || driver_off < (est - body).norm() + 0.03;
+}
+
 void
-Estimator::hide(int dev, double now)
+Estimator::hide(int dev, double now, bool by_guard)
 {
 	Device &d = devices[size_t(dev)];
 	if (d.out.state != State::READY || !d.ins.started()) {
@@ -378,7 +399,8 @@ Estimator::hide(int dev, double now)
 	d.resting = false;
 	d.planted = false;
 	d.return_since = 0;
-	d.last_far = 0;
+	d.sense_since = 0;
+	d.by_guard = by_guard;
 	d.last_model_fix = now;
 	d.losses++;
 	d.handover_ready = false;
@@ -566,6 +588,7 @@ Estimator::learn(double now)
 	}
 
 	// How well would we have done just now?
+	DeviceMask contradicting = 0;
 	for (int i = 1; i < kMaxDevices; i++) {
 		if (!s.has(i)) {
 			continue;
@@ -585,34 +608,36 @@ Estimator::learn(double now)
 		if (m == nullptr) {
 			continue;
 		}
-		const double e = (m->predict(s, s.q[size_t(i)].cast<double>(), nullptr) - p).norm();
-		const double a = 1.0 / (config.learn_hz * 20);
-		if (!d.error_known) {
-			d.error_known = true;
-			d.error_ema = e;
-			d.error_var = e * e;
-		}
-		d.error_ema += (1.0 / (config.learn_hz * 3)) * (e - d.error_ema);
-		d.error_var += a * (e * e - d.error_var);
-
-		// Taken off, or strapped on elsewhere: what we know is about the old spot.
-		if (d.error_ema > std::max(0.30, 6 * m->sigma)) {
-			if (d.misfit_since == 0) {
-				d.misfit_since = now;
-			} else if (now - d.misfit_since > 10) {
-				d.misfit_since = 0;
-				d.error_known = false;
-				d.dropped++;
-				d.votes = {};
-				if (hip_dev == i) {
-					hip_dev = 0;
-				}
-				forget_device(i);
-			}
+		double sigma = 0;
+		const double e = (m->predict(s, s.q[size_t(i)].cast<double>(), &sigma) - p).norm();
+		// Off by a lot in a pose we know. Sigma is large in new poses, those
+		// are allowed to surprise us and are what we want to learn from.
+		const bool contradicts = e > std::max(0.25, 6 * sigma);
+		d.misfit += (contradicts ? 1.0 : -2.0) / config.learn_hz;
+		d.misfit = std::max(d.misfit, 0.0);
+		if (contradicts) {
+			// A reflection, most likely, which must not be learned.
+			contradicting |= 1u << i;
 		} else {
-			d.misfit_since = 0;
+			if (!d.error_known) {
+				d.error_known = true;
+				d.error_var = e * e;
+			}
+			d.error_var += (1.0 / (config.learn_hz * 20)) * (e * e - d.error_var);
+		}
+		// Taken off, or strapped on elsewhere: what we know is about the old spot.
+		if (d.misfit > 12) {
+			d.misfit = 0;
+			d.error_known = false;
+			d.dropped++;
+			d.votes = {};
+			if (hip_dev == i) {
+				hip_dev = 0;
+			}
+			forget_device(i);
 		}
 	}
+	s.mask &= ~contradicting;
 	store.add(s);
 
 	if (now < next_refit) {
@@ -661,7 +686,7 @@ Estimator::ready(int dev, DeviceMask refs, double now)
  */
 
 bool
-Estimator::predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma)
+Estimator::predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma, Mat3 *out_turn)
 {
 	if (!config.use_model) {
 		return false;
@@ -677,6 +702,13 @@ Estimator::predict(int dev, double now, bool allow_chain, Vec3 &out, double &sig
 		return false;
 	}
 	out = m->predict(s, d.ins.q, &sigma);
+	if (out_turn != nullptr) {
+		constexpr double h = 0.01;
+		for (int i = 0; i < 3; i++) {
+			const Quat dq = quat_exp(h * Vec3::Unit(i));
+			out_turn->col(i) = (m->predict(s, d.ins.q * dq, nullptr) - out) / h;
+		}
+	}
 	if (chain) {
 		sigma = std::hypot(sigma, 0.5 * devices[size_t(hip_dev)].out.sigma);
 	}
@@ -702,12 +734,19 @@ Estimator::tick_hidden(int dev, double now)
 		d.ins.correct_velocity(Vec3::Zero(), config.stance_sigma);
 	}
 
+	if (d.out.state == State::HOLDING) {
+		// The samples only turn it from here on.
+		d.ins.p = d.hold;
+		d.ins.stop_moving();
+	}
+
 	const double step = now - d.last_model_fix;
 	if (step >= 0.0195) {
 		d.last_model_fix = now;
 		Vec3 p;
 		double sigma = 0;
-		if (predict(dev, now, true, p, sigma)) {
+		Mat3 turn;
+		if (predict(dev, now, true, p, sigma, &turn)) {
 			d.unanchored_since = 0;
 			const double corr = imu ? config.model_corr_s : config.model_corr_noimu_s;
 			double r = sigma * std::sqrt(std::max(1.0, corr / std::min(step, 0.1)));
@@ -725,7 +764,7 @@ Estimator::tick_hidden(int dev, double now)
 				r /= std::sqrt(std::max(pull, 1e-3));
 			}
 			if (use) {
-				d.ins.correct_position(p, r);
+				d.ins.correct_position(p, r, imu ? turn : Mat3(Mat3::Zero()));
 			}
 			d.out.sigma = std::min(sigma, std::max(0.005, d.ins.position_sigma()));
 			d.out.state = State::ESTIMATING;
@@ -736,8 +775,12 @@ Estimator::tick_hidden(int dev, double now)
 			// Samples alone are good for a moment, then only for the rotation.
 			const double alone = now - d.unanchored_since;
 			if (alone > config.alone_s) {
-				d.ins.correct_velocity(Vec3::Zero(), alone > config.alone_s + 0.6 ? 0.01 : 0.2);
-				d.out.state = State::HOLDING;
+				if (alone <= config.alone_s + 0.6) {
+					d.ins.correct_velocity(Vec3::Zero(), 0.2);
+				} else if (d.out.state != State::HOLDING) {
+					d.out.state = State::HOLDING;
+					d.hold = d.ins.p;
+				}
 			}
 			d.out.sigma = std::max(0.005, d.ins.position_sigma());
 		}
@@ -794,7 +837,7 @@ Estimator::tick(int64_t now_ns)
 		if (!d.hidden && d.pose.track == Track::OK && now - seconds(d.pose.arrival_ns) > 0.06 &&
 		    now - seconds(d.pose.arrival_ns) < 2) {
 			// The driver went quiet without a word.
-			hide(i, now);
+			hide(i, now, false);
 		}
 		if (d.hidden) {
 			tick_hidden(i, now);

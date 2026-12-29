@@ -102,6 +102,8 @@ public:
 
 	//! The estimation (see BodyEstimation) takes over as soon as the pose is lost.
 	std::atomic<bool> estimation_armed{false};
+	//! Distance a pose may jump without the estimation having a look first, 0 for any.
+	std::atomic<float> jump_guard{0};
 
 	virtual ~Device();
 
@@ -226,6 +228,8 @@ private:
 	mutable bool easing_active{false};
 	//! See @ref sensor_to_device (`dark_mutex`).
 	mutable xrt_pose sensor_offset = XRT_POSE_IDENTITY;
+	//! Since when a jumped pose is held back (`dark_mutex`).
+	mutable int64_t held_back_since{0};
 
 	//! Pass a pose on to the estimation.
 	void

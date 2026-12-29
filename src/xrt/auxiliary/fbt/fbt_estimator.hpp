@@ -61,9 +61,13 @@ struct Config
 	double learn_hz{10};
 	double settle_s{0.4};
 
+	//! Back in sight: how long the pose has to make sense before it is used.
 	double confirm_s{0.04};
-	double confirm_far_s{0.6};
-	double far_m{0.35};
+	//! Longest wait for a pose that doesn't, after which it is used anyway.
+	double confirm_far_s{1.0};
+	double confirm_guard_s{5.0};
+	//! This close to the estimate it makes sense without asking the model.
+	double near_m{0.08};
 	double blend_speed{1.5};
 	double blend_min_s{0.12};
 	double blend_max_s{1.0};
@@ -168,10 +172,12 @@ private:
 		bool hidden{false};   //!< We are standing in for it.
 		double hidden_since{0};
 		double unanchored_since{0};
+		Vec3 hold{Vec3::Zero()}; //!< Where it stands while holding.
 		bool resting{false};
 		bool planted{false};
-		double return_since{0};
-		double last_far{0};
+		double return_since{0};  //!< The driver calls it tracked again.
+		double sense_since{0};   //!< And it has made sense.
+		bool by_guard{false};    //!< Hidden because of a jump.
 		Ins ins{InsConfig{}};
 		SampleClock clock;
 		RailDetector rail;
@@ -186,10 +192,9 @@ private:
 		double last_model_fix{0};
 		double floor{1e9};
 		double reach{0}; //!< Furthest from the head so far.
-		double error_ema{0};
 		double error_var{0};
 		bool error_known{false};
-		double misfit_since{0};
+		double misfit{0}; //!< How long it hasn't fit the body, seconds.
 		HipVotes votes;
 		Estimate out;
 		Handover handover;
@@ -210,7 +215,9 @@ private:
 	bool
 	imu_live(const Device &d, double now) const;
 	void
-	hide(int dev, double now);
+	hide(int dev, double now, bool by_guard);
+	bool
+	makes_sense(int dev, const PoseEvent &ev, double now);
 	void
 	show(int dev, double now, bool blend);
 	bool
@@ -222,7 +229,7 @@ private:
 	void
 	tick_hidden(int dev, double now);
 	bool
-	predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma);
+	predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma, Mat3 *out_turn);
 	//! Where everything tracked was at a given moment, close to now.
 	Snapshot
 	snapshot(double now, double at, int except, bool with_estimated_hip) const;

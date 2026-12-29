@@ -123,6 +123,7 @@ private:
 	std::atomic<int64_t> next_refresh_ns{0};
 
 	// Only touched by our own thread.
+	xrt::auxiliary::fbt::Config config;
 	std::unique_ptr<xrt::auxiliary::fbt::Estimator> estimator;
 	xrt::auxiliary::fbt::Recorder recorder;
 	std::array<Known, xrt::auxiliary::fbt::kMaxDevices> known;

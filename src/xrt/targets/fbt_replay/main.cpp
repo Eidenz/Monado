@@ -39,6 +39,8 @@ struct Options
 	double to{1e18};
 	bool with_rotation{false};
 	bool list{false};
+	//! Instead of hiding, make the pose jump this far while it claims to be tracked.
+	double jump{0};
 	//! Print every window whose typical error is above this, in cm.
 	double worse{1e9};
 	unsigned threads{14};
@@ -474,6 +476,7 @@ run_pass(const Options &opt, const Loaded &rec, const std::map<int, std::string>
 			est.room_changed();
 		} else if (r.type == RecordType::POSE) {
 			PoseEvent p = rec.poses[r.index];
+			const PoseEvent r_pose = p;
 			if (p.track == Track::OK) {
 				last_ok[r.dev] = p;
 			}
@@ -498,6 +501,16 @@ run_pass(const Options &opt, const Loaded &rec, const std::map<int, std::string>
 				}
 				p.p = it->second.hold;
 				p.v.setZero();
+				if (opt.jump > 0) {
+					// A reflection: a wrong place that moves along, a bit unsteady.
+					p = r_pose;
+					const double a = 2.4 * index + r.dev;
+					p.p += opt.jump * Vec3(std::cos(a), 0.4 * std::sin(1.7 * a), std::sin(a));
+					p.p += 0.02 * Vec3(std::sin(40 * t), std::cos(33 * t), std::sin(27 * t));
+					if (!standing_in && p.track == Track::OK) {
+						it->second.guess.back() = p.p; // Nobody stopped it.
+					}
+				}
 			}
 			est.on_pose(p);
 		}
@@ -607,7 +620,7 @@ do_eval(const Options &opt, const std::vector<Loaded> &recs)
 							            size_t(j.rec - recs.data()), w.at, w.length, w.dev, part,
 							            100 * w.mean, 100 * w.hold_mean, w.taken ? "" : ", NOT STARTED");
 						}
-						if (!w.taken) {
+						if (!w.taken && opt.jump == 0) {
 							missed++;
 							continue;
 						}
@@ -769,6 +782,8 @@ main(int argc, char **argv)
 			opt.from = std::atof(value().c_str());
 		} else if (a == "--to") {
 			opt.to = std::atof(value().c_str());
+		} else if (a == "--jump") {
+			opt.jump = std::atof(value().c_str());
 		} else if (a == "--worse") {
 			opt.worse = std::atof(value().c_str());
 		} else if (a == "--threads") {

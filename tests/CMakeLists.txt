@@ -6,6 +6,7 @@
 set(tests
     tests_cxx_wrappers
     tests_deque
+    tests_fbt
     tests_generic_callbacks
     tests_glue_blob_sink
     tests_glue_device
@@ -77,6 +78,8 @@ foreach(testname ${tests})
 	add_test(NAME ${testname} COMMAND ${testname} --success --allow-running-no-tests)
 	set_target_properties(${testname} PROPERTIES FOLDER monado_tests)
 endforeach()
+
+target_link_libraries(tests_fbt PRIVATE aux_fbt)
 
 # For tests that require more than just aux_util, link those other libs down here.
 

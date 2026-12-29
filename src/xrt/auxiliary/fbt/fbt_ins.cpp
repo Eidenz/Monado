@@ -42,7 +42,7 @@ ImuCalibration::add_pose(double t, const Quat &q)
 		}
 		if (!gap_pending) {
 			const double a = quat_log(poses.back().q.conjugate() * q).norm();
-			if (a > 0.5 * (t - poses.back().t)) {
+			if (a > 0.2 * (t - poses.back().t)) {
 				turned += a;
 			}
 		}
@@ -75,8 +75,8 @@ ImuCalibration::gap()
 bool
 ImuCalibration::worth_trying() const
 {
-	// Around two full turns in total, in any direction.
-	return turned > 12.0 && poses.size() > 150 && imus.size() > 200;
+	// More than one full turn in total, in any direction. Hips turn slowly.
+	return turned > 8.0 && poses.size() > 150 && imus.size() > 200;
 }
 
 void
@@ -468,12 +468,24 @@ Ins::past_at(double at, Past &out) const
 	return true;
 }
 
-void
-Ins::correct(int block, const Vec3 &residual, double sigma, double since)
+namespace {
+//! Measures one of the parts of the state directly.
+Eigen::Matrix<double, 3, 15>
+part(int block)
 {
-	Mat3 s = cov.block<3, 3>(block, block);
+	Eigen::Matrix<double, 3, 15> h = Eigen::Matrix<double, 3, 15>::Zero();
+	h.block<3, 3>(0, block).setIdentity();
+	return h;
+}
+} // namespace
+
+void
+Ins::correct(const Eigen::Matrix<double, 3, 15> &h, const Vec3 &residual, double sigma, double since)
+{
+	const Eigen::Matrix<double, 15, 3> ph = cov * h.transpose();
+	Mat3 s = h * ph;
 	s.diagonal().array() += sigma * sigma;
-	const Eigen::Matrix<double, 15, 3> k = cov.block<15, 3>(0, block) * s.inverse();
+	const Eigen::Matrix<double, 15, 3> k = ph * s.inverse();
 	const Vec15 d = k * residual;
 	cov -= (k * s * k.transpose()).eval();
 	cov = (0.5 * (cov + cov.transpose())).eval();
@@ -507,9 +519,9 @@ Ins::correct_pose(double at, const Quat &mq, const Vec3 &mp)
 	if (!running || !past_at(at, was)) {
 		return;
 	}
-	correct(0, mp - was.p, config.pose_sigma_p, at);
+	correct(part(0), mp - was.p, config.pose_sigma_p, at);
 	past_at(at, was);
-	correct(6, quat_log(was.q.conjugate() * mq), config.pose_sigma_q, at);
+	correct(part(6), quat_log(was.q.conjugate() * mq), config.pose_sigma_q, at);
 }
 
 double
@@ -523,21 +535,33 @@ Ins::innovation(double at, const Vec3 &mp) const
 }
 
 void
-Ins::correct_position(const Vec3 &mp, double sigma)
+Ins::correct_position(const Vec3 &mp, double sigma, const Mat3 &turn)
 {
-	correct(0, mp - p, sigma, t);
+	Eigen::Matrix<double, 3, 15> h = part(0);
+	h.block<3, 3>(0, 6) = -turn;
+	correct(h, mp - p, sigma, t);
 }
 
 void
 Ins::correct_velocity(const Vec3 &mv, double sigma)
 {
-	correct(3, mv - v, sigma, t);
+	correct(part(3), mv - v, sigma, t);
 }
 
 void
-Ins::correct_rotation(const Quat &mq, double sigma)
+Ins::set_rotation(const Quat &mq, const Vec3 &mw)
 {
-	correct(6, quat_log(q.conjugate() * mq), sigma, t);
+	q = mq.normalized();
+	w = mw;
+}
+
+void
+Ins::stop_moving()
+{
+	v.setZero();
+	cov.block<15, 3>(0, 3).setZero();
+	cov.block<3, 15>(3, 0).setZero();
+	cov.diagonal().segment<3>(3).setConstant(0.01 * 0.01);
 }
 
 void
@@ -594,12 +618,17 @@ Ins::still(double window, double max_gyro, double max_accel) const
 		return false;
 	}
 	mean /= n;
+	// Against the direction of gravity too: at the end of a swing nothing turns
+	// or shakes for a moment, but it is well on its way back.
+	const double off = (q * (mean - accel_bias) - Vec3(0, kGravity, 0)).norm();
+	if (off > max_accel) {
+		return false;
+	}
 	double var = 0;
 	for (auto it = recent.rbegin(); it != recent.rend() && it->t >= from; ++it) {
 		var += (it->acc - mean).squaredNorm();
 	}
-	const double off = std::abs((mean - accel_bias).norm() - kGravity);
-	return std::sqrt(var / n) < max_accel && off < max_accel;
+	return std::sqrt(var / n) < max_accel;
 }
 
 bool
