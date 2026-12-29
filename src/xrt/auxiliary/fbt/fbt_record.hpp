@@ -150,7 +150,7 @@ private:
 	std::string file_path;
 	std::FILE *file{nullptr};
 	std::thread thread;
-	//! Poses are thinned to 250 a second per device, state changes always go in.
+	//! Poses are thinned to around 300 a second per device, state changes always go in.
 	std::array<int64_t, kMaxDevices> last_pose_ns{};
 	std::array<Track, kMaxDevices> last_track{};
 };

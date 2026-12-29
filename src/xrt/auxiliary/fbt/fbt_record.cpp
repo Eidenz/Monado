@@ -163,7 +163,7 @@ Recorder::add_pose(const PoseEvent &ev)
 	{
 		std::lock_guard lk(mutex);
 		const bool changed = last_track[ev.dev] != ev.track;
-		if (!changed && ev.arrival_ns - last_pose_ns[ev.dev] < 3'800'000) {
+		if (!changed && ev.arrival_ns - last_pose_ns[ev.dev] < 2'900'000) {
 			return;
 		}
 		last_track[ev.dev] = ev.track;

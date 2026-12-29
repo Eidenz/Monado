@@ -216,7 +216,7 @@ TEST_CASE("fbt recording")
 	CHECK(device);
 	CHECK(mark);
 	CHECK(imus == 1000);
-	CHECK(poses < 300); // Thinned out,
+	CHECK(poses < 400); // Thinned out,
 	CHECK(poses > 200);
 	CHECK(lost == 1); // but never a change of state.
 
