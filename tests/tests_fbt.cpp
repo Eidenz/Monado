@@ -255,6 +255,29 @@ TEST_CASE("fbt motion sensor calibration")
 	CHECK(r.delay_s == Catch::Approx(0.007).margin(0.001));
 }
 
+TEST_CASE("fbt motion sensor calibration with little motion")
+{
+	// A foot that shifts a bit while standing.
+	auto stand = [](double t) { return turn(0.25 * std::sin(1.3 * t), Vec3(1, 0.4, 0.2)) * turn(0.7, Vec3(1, 2, 3)); };
+	Mat3 swapped;
+	swapped << 0, 1, 0, 0, 0, 1, 1, 0, 0;
+	for (const Mat3 &axes : {Mat3(Mat3::Identity()), swapped}) {
+		ImuCalibration cal;
+		for (int i = 0; i < 10000; i++) {
+			const double t = 50 + i * 0.001;
+			const Vec3 gyr = quat_log(stand(t - 1e-3).conjugate() * stand(t + 1e-3)) / 2e-3;
+			cal.add_imu(t, axes * (stand(t).conjugate() * Vec3(0, kGravity, 0)), axes * gyr);
+			if (i % 4 == 0) {
+				cal.add_pose(t, stand(t));
+			}
+		}
+		REQUIRE(cal.worth_trying());
+		CHECK_FALSE(cal.turned_a_lot());
+		// Enough to recognize what is expected, not to believe anything else.
+		CHECK(cal.solve(true).valid == axes.isIdentity());
+	}
+}
+
 TEST_CASE("fbt stands in for hidden trackers")
 {
 	const bool with_imu = GENERATE(true, false);
@@ -393,10 +416,12 @@ TEST_CASE("fbt starts over in a new room setup")
 TEST_CASE("fbt reflections")
 {
 	const bool guard = GENERATE(true, false);
-	CAPTURE(guard);
+	const bool with_imu = GENERATE(true, false);
+	CAPTURE(guard, with_imu);
 	Config config;
 	config.guard = guard;
 	Session s{config};
+	s.with_imu = with_imu;
 	s.run(60);
 
 	// Somewhere else, but the driver swears by it.
@@ -422,9 +447,11 @@ TEST_CASE("fbt reflections")
 	s.run(5);
 	CHECK(s.est.estimate(LEFT).state == State::READY);
 	CHECK(s.est.info(LEFT).model_sigma < 0.05);
-	s.meddle = hide_all;
-	s.run(3);
-	CHECK(s.error(LEFT) < 0.12);
+	if (with_imu) {
+		s.meddle = hide_all;
+		s.run(3);
+		CHECK(s.error(LEFT) < 0.12);
+	}
 }
 
 TEST_CASE("fbt no false alarms")

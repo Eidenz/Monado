@@ -34,6 +34,7 @@ public:
 		double correlation{0}; //!< 1 when gyro and poses agree perfectly.
 		double tilt_deg{0};    //!< Average gravity direction error.
 		int pairs{0};
+		bool usual{false}; //!< Plain axes, as they come.
 	};
 
 	void
@@ -47,6 +48,9 @@ public:
 	//! Whether enough motion was seen to try.
 	bool
 	worth_trying() const;
+	//! Whether there was enough to tell any axes apart, not just confirm the usual ones.
+	bool
+	turned_a_lot() const;
 
 	//! @param snap  Round to plain axes and units when close, for live use.
 	Result

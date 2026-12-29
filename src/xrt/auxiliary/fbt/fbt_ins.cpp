@@ -75,8 +75,14 @@ ImuCalibration::gap()
 bool
 ImuCalibration::worth_trying() const
 {
+	return turned > 1.0 && poses.size() > 150 && imus.size() > 200;
+}
+
+bool
+ImuCalibration::turned_a_lot() const
+{
 	// More than one full turn in total, in any direction. Hips turn slowly.
-	return turned > 8.0 && poses.size() > 150 && imus.size() > 200;
+	return turned > 8.0;
 }
 
 void
@@ -138,6 +144,9 @@ ImuCalibration::solve(bool snap) const
 		double corr{-1};
 		Mat3 r{Mat3::Identity()};
 		double scale{1};
+		//! With the axes as they come.
+		double usual_corr{-1};
+		double usual_scale{1};
 	};
 	auto try_delay = [&](double delay) {
 		size_t h0 = 0;
@@ -172,6 +181,8 @@ ImuCalibration::solve(bool snap) const
 		const double tr = svd.singularValues().dot(d);
 		f.corr = tr / std::sqrt(gg * ww);
 		f.scale = tr / gg;
+		f.usual_corr = b.trace() / std::sqrt(gg * ww);
+		f.usual_scale = b.trace() / gg;
 		return f;
 	};
 
@@ -202,6 +213,13 @@ ImuCalibration::solve(bool snap) const
 	res.delay_s = delay;
 	res.axes = best_fit.r;
 	res.gyro_scale = best_fit.scale;
+	if (snap && best_fit.usual_corr > best_fit.corr - 0.02) {
+		// With little motion anything fits, so prefer what is most likely.
+		res.usual = true;
+		res.axes = Mat3::Identity();
+		res.correlation = best_fit.usual_corr;
+		res.gyro_scale = best_fit.usual_scale;
+	}
 
 	if (snap) {
 		// Real mountings are plain axis swaps, anything finer is noise.
@@ -259,7 +277,7 @@ ImuCalibration::solve(bool snap) const
 			}
 		}
 	}
-	res.valid = res.correlation > 0.93 && res.tilt_deg < 6;
+	res.valid = res.correlation > 0.93 && res.tilt_deg < 6 && (res.usual || turned_a_lot() || !snap);
 	return res;
 }
 
@@ -273,6 +291,11 @@ ImuCalibration::solve(bool snap) const
 double
 SampleClock::map(double sample_time, double arrival_s)
 {
+	if (started && sample_time == last_sample) {
+		// A clock that stands still is no clock.
+		last_out = std::max(last_out, arrival_s);
+		return last_out;
+	}
 	const double seen = arrival_s - sample_time;
 	if (!started || std::abs(seen - offset) > 0.5 || sample_time < last_sample - 0.5) {
 		started = true;

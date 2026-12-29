@@ -304,12 +304,12 @@ Estimator::on_pose(const PoseEvent &ev)
 	}
 
 	if (d.hidden) {
+		if (!imu_live(d, now) && ev.track >= Track::DEGRADED) {
+			// Without our own samples the driver's rotation has to do.
+			d.ins.set_rotation(ev.q, ev.w);
+		}
 		if (ev.track != Track::OK) {
 			d.return_since = 0;
-			if (!imu_live(d, now) && ev.track == Track::DEGRADED) {
-				// Without our own samples the driver's rotation has to do.
-				d.ins.set_rotation(ev.q, ev.w);
-			}
 			return;
 		}
 		// Back in sight, but the first poses are often still settling, and
@@ -342,6 +342,12 @@ Estimator::on_pose(const PoseEvent &ev)
 		d.last_pose_fix = t;
 		return;
 	}
+	const double jump = d.ins.innovation(t, ev.p);
+	if (config.guard && d.out.state == State::READY && jump > config.guard_jump_m + 4 * d.ins.position_sigma()) {
+		d.guards++;
+		hide(ev.dev, now, true);
+		return;
+	}
 	if (!imu_live(d, now)) {
 		// The filter only idles along, ready to take over.
 		d.ins.reset(t, ev.q, ev.p, ev.v);
@@ -353,12 +359,6 @@ Estimator::on_pose(const PoseEvent &ev)
 		return;
 	}
 	d.last_pose_fix = t;
-	const double jump = d.ins.innovation(t, ev.p);
-	if (config.guard && d.out.state == State::READY && jump > config.guard_jump_m + 4 * d.ins.position_sigma()) {
-		d.guards++;
-		hide(ev.dev, now, true);
-		return;
-	}
 	if (jump > 0.10) {
 		// The optical side corrected itself, follow.
 		d.ins.reset(t, ev.q, ev.p, ev.v);
