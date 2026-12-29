@@ -62,6 +62,7 @@ Config::set(const std::string &name, double value)
 	    {"doubt_p", &doubt_p},
 	    {"doubt_v", &doubt_v},
 	    {"clipped_accel", &ins.clipped_accel},
+	    {"smooth_s", &smooth_s},
 	    {"refit_s", &refit_s},
 	    {"learn_hz", &learn_hz},
 	    {"settle_s", &settle_s},
@@ -398,6 +399,8 @@ Estimator::hide(int dev, double now, bool by_guard)
 	d.unanchored_since = 0;
 	d.resting = false;
 	d.planted = false;
+	d.smooth.setZero();
+	d.last_tick = now;
 	d.return_since = 0;
 	d.sense_since = 0;
 	d.by_guard = by_guard;
@@ -417,7 +420,7 @@ Estimator::show(int dev, double now, bool blend)
 	d.handover.start_ns = m.t_ns;
 	if (blend) {
 		const double t = seconds(m.t_ns);
-		const Vec3 est = d.ins.p + d.ins.v * std::clamp(t - d.ins.t, -0.03, 0.03);
+		const Vec3 est = d.ins.p + d.smooth + d.ins.v * std::clamp(t - d.ins.t, -0.03, 0.03);
 		d.handover.dp = est - m.p;
 		d.handover.dq = (d.ins.q * m.q.conjugate()).normalized();
 		const double angle = quat_log(d.handover.dq).norm();
@@ -719,10 +722,23 @@ void
 Estimator::tick_hidden(int dev, double now)
 {
 	Device &d = devices[size_t(dev)];
-	const bool imu = imu_live(d, now);
-	if (!imu) {
+	if (!imu_live(d, now)) {
 		d.ins.coast(now);
 	}
+
+	// The filter may correct itself at once, to the eye that is a twitch.
+	d.smooth *= std::exp(-std::max(0.0, now - d.last_tick) / std::max(config.smooth_s, 1e-3));
+	d.last_tick = now;
+	const Vec3 before = d.ins.p;
+	correct_hidden(dev, now);
+	d.smooth += before - d.ins.p;
+}
+
+void
+Estimator::correct_hidden(int dev, double now)
+{
+	Device &d = devices[size_t(dev)];
+	const bool imu = imu_live(d, now);
 
 	d.resting = imu && d.ins.resting(d.resting);
 	d.planted = imu && dev != hip_dev && d.ins.p.y() < d.floor + config.stance_height && d.ins.stance(d.planted);
@@ -850,6 +866,10 @@ Estimator::tick(int64_t now_ns)
 		d.out.q = d.ins.q;
 		d.out.p = d.ins.p;
 		d.out.v = d.ins.v;
+		if (d.hidden) {
+			d.out.p += d.smooth;
+			d.out.v -= d.smooth / std::max(config.smooth_s, 1e-3);
+		}
 		d.out.w = d.ins.w;
 	}
 }

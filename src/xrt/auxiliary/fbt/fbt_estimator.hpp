@@ -57,6 +57,9 @@ struct Config
 	//! Let hidden trackers lean on the estimate of a hidden hip tracker.
 	bool chain_hip{true};
 
+	//! Corrections of a hidden tracker are spread over about this long.
+	double smooth_s{0.1};
+
 	double refit_s{10};
 	double learn_hz{10};
 	double settle_s{0.4};
@@ -175,6 +178,8 @@ private:
 		Vec3 hold{Vec3::Zero()}; //!< Where it stands while holding.
 		bool resting{false};
 		bool planted{false};
+		Vec3 smooth{Vec3::Zero()}; //!< Correction not shown yet.
+		double last_tick{0};
 		double return_since{0};  //!< The driver calls it tracked again.
 		double sense_since{0};   //!< And it has made sense.
 		bool by_guard{false};    //!< Hidden because of a jump.
@@ -228,6 +233,8 @@ private:
 	vote_hip(double now);
 	void
 	tick_hidden(int dev, double now);
+	void
+	correct_hidden(int dev, double now);
 	bool
 	predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma, Mat3 *out_turn);
 	//! Where everything tracked was at a given moment, close to now.
