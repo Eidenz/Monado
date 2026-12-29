@@ -18,6 +18,8 @@
 
 #include "xrt/xrt_config_drivers.h"
 
+#include "fbt/fbt_estimator.hpp"
+
 #include "vp2/vp2_hid.h"
 #ifdef XRT_BUILD_DRIVER_PIMAX_P2
 #include "pimax_p2/pimax_p2.h"
@@ -98,6 +100,9 @@ public:
 	//! Running_OK). Reported through @ref xrt_device::get_tracking_state.
 	mutable std::atomic<bool> tracking{false};
 
+	//! The estimation (see BodyEstimation) takes over as soon as the pose is lost.
+	std::atomic<bool> estimation_armed{false};
+
 	virtual ~Device();
 
 	xrt_input *
@@ -105,6 +110,21 @@ public:
 
 	void
 	update_pose(const vr::DriverPose_t &newPose) const;
+
+	/*!
+	 * Serve an estimated pose. From here on the driver's own poses are ignored,
+	 * until @ref end_estimate.
+	 */
+	void
+	push_estimate(const xrt::auxiliary::fbt::Estimate &est);
+
+	//! Back to the driver's poses, eased over by the handover.
+	void
+	end_estimate(const xrt::auxiliary::fbt::Handover &handover);
+
+	//! From the motion sensor, which the driver tracks, to the pose apps see.
+	xrt_pose
+	sensor_to_device() const;
 
 	//! Helper to use the @ref m_relation_history member.
 	void
@@ -132,7 +152,8 @@ public:
 	set_driver(vr::ITrackedDeviceServerDriver *new_driver);
 
 	//! Re-read SteamVR's room setup if its files changed (at most once a second).
-	static void
+	//! @return true if the play space moved.
+	static bool
 	poll_chaperone();
 
 	//! Call with `devices_mut` held.
@@ -198,6 +219,17 @@ private:
 	mutable HistoryTail history_tail{HistoryTail::LIVE};
 	//! Whether the last pose update was valid (connected and poseIsValid).
 	mutable std::atomic<bool> pose_valid{false};
+	//! Whether @ref push_estimate provides the poses right now.
+	std::atomic<bool> estimated{false};
+	//! Easing from the last estimate to the driver's poses (`dark_mutex`).
+	mutable xrt::auxiliary::fbt::Handover easing{};
+	mutable bool easing_active{false};
+	//! See @ref sensor_to_device (`dark_mutex`).
+	mutable xrt_pose sensor_offset = XRT_POSE_IDENTITY;
+
+	//! Pass a pose on to the estimation.
+	void
+	feed_estimation(const vr::DriverPose_t &newPose) const;
 
 	//! Bring the history in line with the hold mode while the device is dark.
 	void

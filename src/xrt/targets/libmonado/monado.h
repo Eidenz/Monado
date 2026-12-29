@@ -26,7 +26,7 @@ extern "C" {
 //! Major version of the API.
 #define MND_API_VERSION_MAJOR 1
 //! Minor version of the API.
-#define MND_API_VERSION_MINOR 11
+#define MND_API_VERSION_MINOR 12
 //! Patch version of the API.
 #define MND_API_VERSION_PATCH 0
 
@@ -516,6 +516,63 @@ mnd_result_t
 mnd_root_get_hold_pose_when_off(mnd_root_t *root, bool *out_hold);
 
 /*!
+ * Choose whether body trackers are estimated while no base station can see
+ * them, instead of freezing in place. How a tracker relates to the rest of the
+ * body is learned while it is tracked, which takes a minute of moving around.
+ * Off by default, applies to every client and takes effect immediately.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root    The libmonado state.
+ * @param enabled True to estimate hidden trackers.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_set_tracker_estimation(mnd_root_t *root, bool enabled);
+
+/*!
+ * Get whether hidden body trackers are estimated, see @ref mnd_root_set_tracker_estimation.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root             The libmonado state.
+ * @param[out] out_enabled Whether hidden trackers are estimated.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_tracker_estimation(mnd_root_t *root, bool *out_enabled);
+
+/*!
+ * Start or stop recording what the headset, controllers and trackers report to
+ * a file in the service's state folder, to work on the estimation later.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root      The libmonado state.
+ * @param recording True to start a new recording, false to finish it.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_set_tracker_recording(mnd_root_t *root, bool recording);
+
+/*!
+ * Get whether a recording is running, see @ref mnd_root_set_tracker_recording.
+ * It can also end by itself, when the disk is full.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root               The libmonado state.
+ * @param[out] out_recording Whether a recording is running.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_tracker_recording(mnd_root_t *root, bool *out_recording);
+
+/*!
  * Get the number of devices
  *
  * @param root                  The libmonado state.
@@ -770,6 +827,39 @@ mnd_root_get_device_battery_status(
  */
 mnd_result_t
 mnd_root_get_device_tracking_state(mnd_root_t *root, uint32_t device_index, bool *out_connected, bool *out_tracking);
+
+/*!
+ * What the estimation of hidden trackers is doing for a device.
+ */
+typedef enum mnd_estimation_state
+{
+	//! Estimation is off, or this isn't a body tracker.
+	MND_ESTIMATION_STATE_NONE = 0,
+	//! Tracked, but not enough seen yet to stand in for it.
+	MND_ESTIMATION_STATE_LEARNING = 1,
+	//! Tracked, and will be estimated once the base stations lose sight of it.
+	MND_ESTIMATION_STATE_READY = 2,
+	//! Hidden, its position is estimated.
+	MND_ESTIMATION_STATE_ESTIMATING = 3,
+	//! Hidden, with nothing to go by: standing still.
+	MND_ESTIMATION_STATE_HOLDING = 4,
+} mnd_estimation_state_t;
+
+/*!
+ * Get what the estimation of hidden trackers is doing for a device, see
+ * @ref mnd_root_set_tracker_estimation. Apps see an estimated tracker as a
+ * tracked one, @ref mnd_root_get_device_tracking_state doesn't.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root           The libmonado state.
+ * @param device_index   Index of the device.
+ * @param[out] out_state What is being done.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_device_estimation_state(mnd_root_t *root, uint32_t device_index, mnd_estimation_state_t *out_state);
 
 /*!
  * Get where a device is right now: the pose of its first pose input (the head

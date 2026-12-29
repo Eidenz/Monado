@@ -41,6 +41,10 @@ struct Config
 	double model_corr_noimu_s{0.02};
 	//! Pull of the model on a tracker that isn't moving, 0 for none.
 	double rest_pull{0.02};
+	//! Same for a foot on the ground: it takes its corrections in the next step.
+	double stance_pull{0.02};
+	//! Further off than this it gets pulled over regardless.
+	double still_off_m{0.20};
 	double stance_sigma{0.04};
 	//! Only this close above the lowest height seen can it be a foot on the ground.
 	double stance_height{0.12};
@@ -164,6 +168,8 @@ private:
 		bool hidden{false};   //!< We are standing in for it.
 		double hidden_since{0};
 		double unanchored_since{0};
+		bool resting{false};
+		bool planted{false};
 		double return_since{0};
 		double last_far{0};
 		Ins ins{InsConfig{}};
@@ -174,6 +180,8 @@ private:
 		double next_calibration{0};
 		double last_imu{-1};
 		double imu_rate{0};
+		int imu_count{0};
+		double imu_count_since{0};
 		double last_pose_fix{0};
 		double last_model_fix{0};
 		double floor{1e9};

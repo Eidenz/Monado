@@ -11,9 +11,17 @@
 
 #include "openvr_driver.h"
 
+class BodyEstimation;
+
+/*!
+ * The lighthouse driver offers every device's raw motion samples through this
+ * interface. They go to the hidden tracker estimation, nothing else is kept.
+ */
 class IOBuffer : public vr::IVRIOBuffer
 {
 public:
+	explicit IOBuffer(BodyEstimation &p_body) : body(p_body) {}
+
 	/** opens an existing or creates a new IOBuffer of unSize bytes */
 	vr::EIOBufferError
 	Open(const char *pchPath,
@@ -41,4 +49,7 @@ public:
 	/** inexpensively checks for readers to allow writers to fast-fail potentially expensive copies and writes. */
 	bool
 	HasReaders(vr::IOBufferHandle_t ulBuffer) override;
+
+private:
+	BodyEstimation &body;
 };

@@ -45,6 +45,7 @@ Config::set(const std::string &name, double value)
 	    {"stance_window_s", &ins.stance_window_s},
 	    {"stance_gyro", &ins.stance_gyro},
 	    {"stance_accel", &ins.stance_accel},
+	    {"still_slack", &ins.still_slack},
 	    {"rest_window_s", &ins.rest_window_s},
 	    {"rest_gyro", &ins.rest_gyro},
 	    {"rest_accel", &ins.rest_accel},
@@ -52,6 +53,8 @@ Config::set(const std::string &name, double value)
 	    {"model_corr_s", &model_corr_s},
 	    {"model_corr_noimu_s", &model_corr_noimu_s},
 	    {"rest_pull", &rest_pull},
+	    {"stance_pull", &stance_pull},
+	    {"still_off_m", &still_off_m},
 	    {"stance_sigma", &stance_sigma},
 	    {"stance_height", &stance_height},
 	    {"alone_s", &alone_s},
@@ -247,13 +250,13 @@ Estimator::on_imu(const ImuEvent &ev)
 	}
 	const double arrival = seconds(ev.arrival_ns);
 	const double t = d.clock.map(ev.sample_time, arrival);
-	if (d.last_imu >= 0) {
-		const double gap = arrival - d.last_imu;
-		if (gap > 0 && gap < 0.5) {
-			d.imu_rate += 0.002 * (1.0 / std::max(gap, 1e-4) - d.imu_rate);
-		}
-	}
 	d.last_imu = arrival;
+	d.imu_count++;
+	if (arrival - d.imu_count_since > 2) {
+		d.imu_rate = d.imu_count_since > 0 ? d.imu_count / (arrival - d.imu_count_since) : 0;
+		d.imu_count = 0;
+		d.imu_count_since = arrival;
+	}
 
 	const bool clipped = d.rail.check(ev.acc, ev.off_scale);
 	if (!d.hidden) {
@@ -372,6 +375,8 @@ Estimator::hide(int dev, double now)
 	d.hidden = true;
 	d.hidden_since = now;
 	d.unanchored_since = 0;
+	d.resting = false;
+	d.planted = false;
 	d.return_since = 0;
 	d.last_far = 0;
 	d.last_model_fix = now;
@@ -687,8 +692,10 @@ Estimator::tick_hidden(int dev, double now)
 		d.ins.coast(now);
 	}
 
-	const bool resting = imu && d.ins.resting();
-	const bool stance = imu && dev != hip_dev && d.ins.p.y() < d.floor + config.stance_height && d.ins.stance();
+	d.resting = imu && d.ins.resting(d.resting);
+	d.planted = imu && dev != hip_dev && d.ins.p.y() < d.floor + config.stance_height && d.ins.stance(d.planted);
+	const bool resting = d.resting;
+	const bool stance = d.planted;
 	if (resting) {
 		d.ins.correct_velocity(Vec3::Zero(), 0.005);
 	} else if (stance) {
@@ -710,11 +717,12 @@ Estimator::tick_hidden(int dev, double now)
 				// No body bends like that, the samples led us astray.
 				d.ins.doubt(config.doubt_p * off, config.doubt_v * off);
 			}
-			if (resting) {
+			if (resting || stance) {
 				// It hasn't moved, so whatever the model now thinks is about
 				// the rest of the body. Only fix what is plainly wrong.
-				use = config.rest_pull > 0 && off > std::max(0.20, 2.5 * sigma);
-				r /= std::sqrt(std::max(config.rest_pull, 1e-3));
+				const double pull = resting ? config.rest_pull : config.stance_pull;
+				use = pull > 0 && off > std::max(config.still_off_m, 2.5 * sigma);
+				r /= std::sqrt(std::max(pull, 1e-3));
 			}
 			if (use) {
 				d.ins.correct_position(p, r);

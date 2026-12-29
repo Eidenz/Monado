@@ -29,6 +29,7 @@
 #include "server.hpp"
 #include "blockqueue.hpp"
 #include "paths.hpp"
+#include "../body_estimation.hpp"
 
 #include "xrt/xrt_system.h"
 #include "xrt/xrt_tracking.h"
@@ -47,6 +48,9 @@ class Context final : public xrt_tracking_origin,
 {
 public:
 	Settings settings;
+
+	//! Stands in for trackers no base station can see.
+	BodyEstimation body;
 
 	struct Vec2Components
 	{
@@ -86,7 +90,7 @@ public:
 
 private:
 	Resources resources;
-	IOBuffer iobuf;
+	IOBuffer iobuf{body};
 	DriverManager man;
 	Server server;
 	BlockQueue blockqueue;

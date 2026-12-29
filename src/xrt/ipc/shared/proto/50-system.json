@@ -94,6 +94,30 @@
 		]
 	},
 
+	"system_set_tracker_estimation": {
+		"in": [
+			{"name": "enabled", "type": "uint32_t"}
+		]
+	},
+
+	"system_get_tracker_estimation": {
+		"out": [
+			{"name": "enabled", "type": "uint32_t"}
+		]
+	},
+
+	"system_set_tracker_recording": {
+		"in": [
+			{"name": "recording", "type": "uint32_t"}
+		]
+	},
+
+	"system_get_tracker_recording": {
+		"out": [
+			{"name": "recording", "type": "uint32_t"}
+		]
+	},
+
 	"system_devices_get_list": {
 		"out": [
 			{"name": "device_list", "type": "struct ipc_device_list"}

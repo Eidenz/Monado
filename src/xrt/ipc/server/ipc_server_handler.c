@@ -11,6 +11,7 @@
  */
 
 #include "util/u_device.h"
+#include "util/u_tracker_estimation.h"
 #include "util/u_misc.h"
 #include "util/u_handles.h"
 #include "util/u_pretty_print.h"
@@ -1702,6 +1703,46 @@ ipc_handle_system_get_hold_pose_when_off(volatile struct ipc_client_state *_ics,
 }
 
 xrt_result_t
+ipc_handle_system_set_tracker_estimation(volatile struct ipc_client_state *_ics, uint32_t enabled)
+{
+	struct ipc_server *s = _ics->server;
+
+	IPC_INFO(s, "System setting tracker estimation to %s.", enabled ? "on" : "off");
+
+	u_tracker_estimation_set_enabled(enabled != 0);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_system_get_tracker_estimation(volatile struct ipc_client_state *_ics, uint32_t *out_enabled)
+{
+	*out_enabled = u_tracker_estimation_get_enabled() ? 1u : 0u;
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_system_set_tracker_recording(volatile struct ipc_client_state *_ics, uint32_t recording)
+{
+	struct ipc_server *s = _ics->server;
+
+	IPC_INFO(s, "System setting tracker recording to %s.", recording ? "on" : "off");
+
+	u_tracker_estimation_set_recording(recording != 0);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_system_get_tracker_recording(volatile struct ipc_client_state *_ics, uint32_t *out_recording)
+{
+	*out_recording = u_tracker_estimation_get_recording() ? 1u : 0u;
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
 ipc_handle_system_get_client_session_running_state(volatile struct ipc_client_state *_ics,
                                                    uint32_t client_id,
                                                    struct xrt_compositor_session_running_state *out_running_state)
@@ -2729,6 +2770,17 @@ ipc_handle_device_get_tracking_state(volatile struct ipc_client_state *ics,
 	GET_XDEV_OR_RETURN(ics, id, xdev);
 
 	return xrt_device_get_tracking_state(xdev, out_connected, out_tracking);
+}
+
+xrt_result_t
+ipc_handle_device_get_estimation_state(volatile struct ipc_client_state *ics, uint32_t id, uint32_t *out_state)
+{
+	struct xrt_device *xdev = NULL;
+	GET_XDEV_OR_RETURN(ics, id, xdev);
+
+	*out_state = (uint32_t)u_tracker_estimation_get_state(xdev);
+
+	return XRT_SUCCESS;
 }
 
 xrt_result_t

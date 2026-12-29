@@ -38,6 +38,8 @@ typedef enum op_mode
 	MODE_SET_BRIGHTNESS,
 	MODE_SET_CONTROLLER_FREEZE,
 	MODE_HOLD_POSE,
+	MODE_TRACKER_ESTIMATION,
+	MODE_TRACKER_RECORDING,
 } op_mode_t;
 
 
@@ -238,6 +240,83 @@ hold_pose_when_off(struct ipc_connection *ipc_c, const char *value)
 	return 0;
 }
 
+static bool
+parse_switch(const char *value, uint32_t *out_on)
+{
+	if (strcmp(value, "on") == 0 || strcmp(value, "1") == 0) {
+		*out_on = 1;
+		return true;
+	}
+	if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0) {
+		*out_on = 0;
+		return true;
+	}
+	PE("Takes on or off.\n");
+	return false;
+}
+
+int
+tracker_estimation(struct ipc_connection *ipc_c, const char *value)
+{
+	uint32_t on = 0;
+	if (value != NULL) {
+		if (!parse_switch(value, &on)) {
+			return 1;
+		}
+		if (ipc_call_system_set_tracker_estimation(ipc_c, on) != XRT_SUCCESS) {
+			PE("Failed to set tracker estimation.\n");
+			return 1;
+		}
+	}
+	if (ipc_call_system_get_tracker_estimation(ipc_c, &on) != XRT_SUCCESS) {
+		PE("Failed to get tracker estimation.\n");
+		return 1;
+	}
+	P("Tracker estimation is %s.\n", on ? "on" : "off");
+
+	static const char *const names[] = {"-", "learning", "ready", "estimating", "holding"};
+	struct ipc_device_list list = {0};
+	if (ipc_call_system_devices_get_list(ipc_c, &list) != XRT_SUCCESS) {
+		PE("Failed to get the devices.\n");
+		return 1;
+	}
+	for (uint32_t i = 0; i < list.device_count; i++) {
+		uint32_t id = list.devices[i].id;
+		uint32_t state = 0;
+		if (ipc_call_device_get_estimation_state(ipc_c, id, &state) != XRT_SUCCESS || state == 0 ||
+		    state >= ARRAY_SIZE(names)) {
+			continue;
+		}
+		struct ipc_device_info info = {0};
+		if (ipc_call_device_get_info_no_arrays(ipc_c, id, &info) != XRT_SUCCESS) {
+			continue;
+		}
+		P("\t%s: %s\n", info.serial, names[state]);
+	}
+	return 0;
+}
+
+int
+tracker_recording(struct ipc_connection *ipc_c, const char *value)
+{
+	uint32_t on = 0;
+	if (value != NULL) {
+		if (!parse_switch(value, &on)) {
+			return 1;
+		}
+		if (ipc_call_system_set_tracker_recording(ipc_c, on) != XRT_SUCCESS) {
+			PE("Failed to set tracker recording.\n");
+			return 1;
+		}
+	}
+	if (ipc_call_system_get_tracker_recording(ipc_c, &on) != XRT_SUCCESS) {
+		PE("Failed to get tracker recording.\n");
+		return 1;
+	}
+	P("Tracker recording is %s.\n", on ? "on" : "off");
+	return 0;
+}
+
 int
 recenter_local_spaces(struct ipc_connection *ipc_c)
 {
@@ -356,6 +435,8 @@ enum LongOptions
 	OPTION_FREEZE,
 	OPTION_UNFREEZE,
 	OPTION_HOLD_POSE,
+	OPTION_TRACKER_ESTIMATION,
+	OPTION_TRACKER_RECORDING,
 };
 
 int
@@ -370,6 +451,7 @@ main(int argc, char *argv[])
 	bool freeze_val = false;
 	char *brightness;
 	const char *hold_pose = NULL;
+	const char *tracker_switch = NULL;
 
 	static struct option long_options[] = {
 	    {"device", required_argument, NULL, OPTION_DEVICE},
@@ -378,6 +460,8 @@ main(int argc, char *argv[])
 	    {"freeze", required_argument, NULL, OPTION_FREEZE},
 	    {"unfreeze", required_argument, NULL, OPTION_UNFREEZE},
 	    {"hold-pose", optional_argument, NULL, OPTION_HOLD_POSE},
+	    {"tracker-estimation", optional_argument, NULL, OPTION_TRACKER_ESTIMATION},
+	    {"tracker-recording", optional_argument, NULL, OPTION_TRACKER_RECORDING},
 	    {NULL, 0, NULL, 0},
 	};
 
@@ -428,6 +512,16 @@ main(int argc, char *argv[])
 			op_mode = MODE_HOLD_POSE;
 			break;
 		}
+		case OPTION_TRACKER_ESTIMATION: {
+			tracker_switch = optarg;
+			op_mode = MODE_TRACKER_ESTIMATION;
+			break;
+		}
+		case OPTION_TRACKER_RECORDING: {
+			tracker_switch = optarg;
+			op_mode = MODE_TRACKER_RECORDING;
+			break;
+		}
 		case '?':
 			if (optopt == 's') {
 				PE("Option -s requires an id to set.\n");
@@ -445,6 +539,9 @@ main(int argc, char *argv[])
 				PE("    --unfreeze <id>: Resume live controller tracking for a client\n");
 				PE("    --hold-pose[=on|off]: Whether powered-off controllers hold their last pose "
 				   "(no value: print the current mode)\n");
+				PE("    --tracker-estimation[=on|off]: Whether body trackers are estimated while no base "
+				   "station sees them (no value: print the status)\n");
+				PE("    --tracker-recording[=on|off]: Record what the trackers report to a file\n");
 			} else {
 				PE("Option `\\x%x' unknown.\n", optopt);
 			}
@@ -491,6 +588,8 @@ main(int argc, char *argv[])
 	case MODE_SET_BRIGHTNESS: exit(set_brightness(&ipc_c, device_val, brightness)); break;
 	case MODE_SET_CONTROLLER_FREEZE: exit(set_controller_freeze(&ipc_c, s_val, freeze_val)); break;
 	case MODE_HOLD_POSE: exit(hold_pose_when_off(&ipc_c, hold_pose)); break;
+	case MODE_TRACKER_ESTIMATION: exit(tracker_estimation(&ipc_c, tracker_switch)); break;
+	case MODE_TRACKER_RECORDING: exit(tracker_recording(&ipc_c, tracker_switch)); break;
 	default: P("Unrecognised operation mode.\n"); exit(1);
 	}
 

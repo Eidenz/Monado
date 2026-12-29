@@ -189,20 +189,24 @@ Context::create(const std::string &steam_install,
 			for (vr::IServerTrackedDeviceProvider *const &provider : ctx->providers)
 				provider->RunFrame();
 			// Pick up a room setup written while we run (Monadeck, SteamVR).
-			Device::poll_chaperone();
+			if (Device::poll_chaperone()) {
+				ctx->body.room_changed();
+			}
 			ctx->frame_thread_event.try_acquire_until(next);
 		}
 	});
+	c->body.start();
 	return c;
 }
 
 Context::Context(const std::string &steam_install, const std::string &steamvr_install, u_logging_level level)
-    : xrt_tracking_origin{}, settings(steam_install, steamvr_install, this), resources(level, steamvr_install),
-      log_level(level), frame_thread_run(true), frame_thread()
+    : xrt_tracking_origin{}, settings(steam_install, steamvr_install, this), body(*this, level),
+      resources(level, steamvr_install), log_level(level), frame_thread_run(true), frame_thread()
 {}
 
 Context::~Context()
 {
+	this->body.stop();
 	this->frame_thread_run.store(false);
 	this->frame_thread_event.release();
 	if (this->frame_thread.joinable())
@@ -1090,6 +1094,10 @@ Context::WritePropertyBatch(vr::PropertyContainerHandle_t ulContainerHandle,
                             vr::PropertyWrite_t *pBatch,
                             uint32_t unBatchEntryCount)
 {
+	if (this->body.write_properties(ulContainerHandle, pBatch, unBatchEntryCount)) {
+		return vr::TrackedProp_Success;
+	}
+
 	std::lock_guard lk(this->devices_mut);
 
 	Device *device = prop_container_to_device(ulContainerHandle);

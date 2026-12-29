@@ -656,6 +656,8 @@ if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)
 		drv_steamvr_lh STATIC
 		steamvr_lh/steamvr_lh.cpp
 		steamvr_lh/device.cpp
+		steamvr_lh/body_estimation.cpp
+		steamvr_lh/body_estimation.hpp
 		steamvr_lh/interfaces/driver_manager.cpp
 		steamvr_lh/interfaces/iobuffer.cpp
 		steamvr_lh/interfaces/resources.cpp
@@ -668,6 +670,7 @@ if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)
 		PRIVATE
 			aux_util
 			aux_math
+			aux_fbt
 			aux_vive
 			drv_vp2
 			drv_includes

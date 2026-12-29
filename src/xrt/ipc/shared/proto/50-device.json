@@ -263,6 +263,15 @@
 		]
 	},
 
+	"device_get_estimation_state": {
+		"in": [
+			{"name": "id", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "state", "type": "uint32_t"}
+		]
+	},
+
 	"device_get_primary_pose": {
 		"in": [
 			{"name": "id", "type": "uint32_t"},

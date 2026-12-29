@@ -127,6 +127,8 @@ struct InsConfig
 	double stance_window_s{0.07};
 	double stance_gyro{0.45};
 	double stance_accel{0.7};
+	//! Factor on the limits for staying still, as opposed to coming to rest.
+	double still_slack{2.2};
 	double rest_window_s{0.35};
 	double rest_gyro{0.10};
 	double rest_accel{0.18};
@@ -192,12 +194,16 @@ public:
 	double
 	position_sigma() const;
 
-	//! Not moving right now, as for a foot on the ground.
+	/*!
+	 * Not moving right now, as for a foot on the ground.
+	 *
+	 * @param already Whether it was until now, which takes more to end.
+	 */
 	bool
-	stance() const;
+	stance(bool already) const;
 	//! Not moving for a while.
 	bool
-	resting() const;
+	resting(bool already) const;
 
 	double t{0};
 	Quat q{Quat::Identity()};

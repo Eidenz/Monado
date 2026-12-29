@@ -603,15 +603,17 @@ Ins::still(double window, double max_gyro, double max_accel) const
 }
 
 bool
-Ins::stance() const
+Ins::stance(bool already) const
 {
-	return still(config.stance_window_s, config.stance_gyro, config.stance_accel);
+	const double k = already ? config.still_slack : 1;
+	return still(config.stance_window_s, k * config.stance_gyro, k * config.stance_accel);
 }
 
 bool
-Ins::resting() const
+Ins::resting(bool already) const
 {
-	return still(config.rest_window_s, config.rest_gyro, config.rest_accel);
+	const double k = already ? config.still_slack : 1;
+	return still(config.rest_window_s, k * config.rest_gyro, k * config.rest_accel);
 }
 
 } // namespace xrt::auxiliary::fbt

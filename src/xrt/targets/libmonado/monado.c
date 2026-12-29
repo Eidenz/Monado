@@ -652,6 +652,68 @@ mnd_root_get_hold_pose_when_off(mnd_root_t *root, bool *out_hold)
 }
 
 mnd_result_t
+mnd_root_set_tracker_estimation(mnd_root_t *root, bool on)
+{
+	CHECK_NOT_NULL(root);
+
+	xrt_result_t r = ipc_call_system_set_tracker_estimation(&root->ipc_c, on ? 1u : 0u);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to set tracker estimation.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_get_tracker_estimation(mnd_root_t *root, bool *out_on)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_on);
+
+	uint32_t on = 0;
+	xrt_result_t r = ipc_call_system_get_tracker_estimation(&root->ipc_c, &on);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get tracker estimation.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	*out_on = on != 0;
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_set_tracker_recording(mnd_root_t *root, bool on)
+{
+	CHECK_NOT_NULL(root);
+
+	xrt_result_t r = ipc_call_system_set_tracker_recording(&root->ipc_c, on ? 1u : 0u);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to set tracker recording.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_get_tracker_recording(mnd_root_t *root, bool *out_on)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_on);
+
+	uint32_t on = 0;
+	xrt_result_t r = ipc_call_system_get_tracker_recording(&root->ipc_c, &on);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get tracker recording.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	*out_on = on != 0;
+	return MND_SUCCESS;
+}
+
+mnd_result_t
 mnd_root_get_device_count(mnd_root_t *root, uint32_t *out_device_count)
 {
 	CHECK_NOT_NULL(root);
@@ -984,6 +1046,25 @@ mnd_root_get_device_tracking_state(mnd_root_t *root, uint32_t device_index, bool
 	xrt_result_t xret = ipc_call_device_get_tracking_state(&root->ipc_c, device_id, out_connected, out_tracking);
 	switch (xret) {
 	case XRT_SUCCESS: return MND_SUCCESS;
+	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
+	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
+	}
+}
+
+mnd_result_t
+mnd_root_get_device_estimation_state(mnd_root_t *root, uint32_t device_index, mnd_estimation_state_t *out_state)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_DEVICE_INDEX(device_index);
+	CHECK_NOT_NULL(out_state);
+
+	// The IPC call takes the service's device id, not our list index.
+	uint32_t device_id = root->device_list.devices[device_index].id;
+
+	uint32_t state = 0;
+	xrt_result_t xret = ipc_call_device_get_estimation_state(&root->ipc_c, device_id, &state);
+	switch (xret) {
+	case XRT_SUCCESS: *out_state = (mnd_estimation_state_t)state; return MND_SUCCESS;
 	case XRT_ERROR_IPC_FAILURE: PE("Connection error!"); return MND_ERROR_OPERATION_FAILED;
 	default: PE("Internal error, shouldn't get here"); return MND_ERROR_OPERATION_FAILED;
 	}

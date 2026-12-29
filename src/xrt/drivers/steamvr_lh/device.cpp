@@ -27,6 +27,7 @@
 #include "util/u_stage_bounds.h"
 
 #include "util/u_time.h"
+#include "util/u_tracker_estimation.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_prober.h"
@@ -379,6 +380,8 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 			dev->driver->EnterStandby();
 		}
 		dev->driver->Deactivate();
+
+		u_tracker_estimation_set_state(dev, U_TRACKER_ESTIMATION_NONE);
 
 		// The context outlives us until the last device releases it, and its frame thread keeps
 		// running that whole time - unregister before tearing anything down so it cannot reach us.
@@ -857,7 +860,9 @@ Device::get_pose(uint64_t at_timestamp_ns, xrt_space_relation *out_relation)
 {
 	// A device that went dark may need its history switched between held and
 	// released if the mode changed since; cheap no-op while it's live.
-	if (!pose_valid.load(std::memory_order_relaxed)) {
+	// Not while the estimation serves the poses, or is about to.
+	if (!pose_valid.load(std::memory_order_relaxed) && !estimated.load(std::memory_order_relaxed) &&
+	    !(estimation_armed.load(std::memory_order_relaxed) && connected.load(std::memory_order_relaxed))) {
 		sync_dark_pose();
 	}
 	m_relation_history_get(this->relation_hist, at_timestamp_ns, out_relation);
@@ -1469,7 +1474,7 @@ Device::init_chaperone(const std::string &steam_install)
 	}
 }
 
-void
+bool
 Device::poll_chaperone()
 {
 	ChaperoneFiles files;
@@ -1477,14 +1482,14 @@ Device::poll_chaperone()
 		std::lock_guard lk(chaperone_mutex);
 		const auto now = std::chrono::steady_clock::now();
 		if (!chaperone_files.watching || now < chaperone_files.next_check) {
-			return;
+			return false;
 		}
 		chaperone_files.next_check = now + std::chrono::seconds(1);
 
 		const auto db_time = modified_time(chaperone_files.db_path);
 		const auto chap_time = modified_time(chaperone_files.chap_path);
 		if (db_time == chaperone_files.db_time && chap_time == chaperone_files.chap_time) {
-			return;
+			return false;
 		}
 		chaperone_files.db_time = db_time;
 		chaperone_files.chap_time = chap_time;
@@ -1495,7 +1500,7 @@ Device::poll_chaperone()
 	// A file that's gone or half-written keeps the play space we have.
 	const std::optional<RoomSetup> room = load_chaperone(files, U_LOGGING_DEBUG);
 	if (!room) {
-		return;
+		return false;
 	}
 	publish_play_area(room->play_area, files.log_level);
 
@@ -1505,6 +1510,7 @@ Device::poll_chaperone()
 	if (changed) {
 		U_LOG_IFL_I(files.log_level, "Room setup changed on disk, play space updated.");
 	}
+	return changed;
 }
 
 inline xrt_space_relation_flags
@@ -1529,6 +1535,19 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	const bool valid = newPose.poseIsValid && newPose.deviceIsConnected;
 	tracking.store(valid && newPose.result == vr::TrackingResult_Running_OK, std::memory_order_relaxed);
 	pose_valid.store(valid, std::memory_order_relaxed);
+
+	if (ctx->body.active()) {
+		feed_estimation(newPose);
+	}
+	if (estimated.load(std::memory_order_relaxed) && newPose.deviceIsConnected) {
+		return;
+	}
+	if (estimation_armed.load(std::memory_order_relaxed) && newPose.deviceIsConnected &&
+	    (!valid || newPose.result != vr::TrackingResult_Running_OK)) {
+		// The estimation picks up within a few milliseconds. Until then the
+		// last pose and its velocity say more than what the driver has now.
+		return;
+	}
 
 	/*
 	 * When the device powers off or the pose goes invalid, by default keep
@@ -1609,10 +1628,142 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	const int64_t ts = os_monotonic_get_ns() + time_s_to_ns(newPose.poseTimeOffset);
 
 	std::lock_guard lk(dark_mutex);
+	sensor_offset = local;
+	if (easing_active) {
+		using namespace xrt::auxiliary::fbt;
+		// The easing is about the sensor, the pose is where the device's origin is.
+		Quat q(relation.pose.orientation.w, relation.pose.orientation.x, relation.pose.orientation.y,
+		       relation.pose.orientation.z);
+		Vec3 p(relation.pose.position.x, relation.pose.position.y, relation.pose.position.z);
+		Vec3 v(relation.linear_velocity.x, relation.linear_velocity.y, relation.linear_velocity.z);
+		easing_active = easing.apply(ts, q, p, v);
+		relation.pose.orientation = {float(q.x()), float(q.y()), float(q.z()), float(q.w())};
+		relation.pose.position = {float(p.x()), float(p.y()), float(p.z())};
+		relation.linear_velocity = {float(v.x()), float(v.y()), float(v.z())};
+	}
 	m_relation_history_push(relation_hist, &relation, ts);
 	last_good = relation;
 	has_last_good = true;
 	history_tail = HistoryTail::LIVE;
+}
+
+void
+Device::feed_estimation(const vr::DriverPose_t &newPose) const
+{
+	using namespace xrt::auxiliary::fbt;
+
+	PoseEvent ev;
+	ev.arrival_ns = os_monotonic_get_ns();
+	ev.t_ns = ev.arrival_ns + time_s_to_ns(newPose.poseTimeOffset);
+	ev.dev = int(container_handle);
+	ev.result = int32_t(newPose.result);
+	if (!newPose.deviceIsConnected) {
+		ev.track = Track::OFF;
+	} else if (!newPose.poseIsValid) {
+		ev.track = Track::INVALID;
+	} else if (newPose.result != vr::TrackingResult_Running_OK) {
+		ev.track = Track::DEGRADED;
+	} else {
+		ev.track = Track::OK;
+	}
+
+	// The sensor's own pose, without the offset to the device's origin.
+	xrt_pose room;
+	{
+		std::lock_guard lk(chaperone_mutex);
+		room = chaperone;
+	}
+	const xrt_pose world = copy_pose(newPose.qWorldFromDriverRotation, newPose.vecWorldFromDriverTranslation);
+	const xrt_pose raw = copy_pose(newPose.qRotation, newPose.vecPosition);
+	xrt_pose base;
+	xrt_pose sensor;
+	math_pose_transform(&room, &world, &base);
+	math_pose_transform(&base, &raw, &sensor);
+	xrt_vec3 v = copy_vec3(newPose.vecVelocity);
+	xrt_vec3 w = copy_vec3(newPose.vecAngularVelocity);
+	math_quat_rotate_vec3(&base.orientation, &v, &v);
+	math_quat_rotate_vec3(&sensor.orientation, &w, &w);
+
+	ev.q = Quat(sensor.orientation.w, sensor.orientation.x, sensor.orientation.y, sensor.orientation.z);
+	if (!(ev.q.norm() > 0.5)) {
+		ev.q = Quat::Identity(); // Seen with invalid poses.
+	}
+	ev.q.normalize();
+	ev.p = Vec3(sensor.position.x, sensor.position.y, sensor.position.z);
+	ev.v = Vec3(v.x, v.y, v.z);
+	ev.w = Vec3(w.x, w.y, w.z);
+	if (!ev.p.allFinite() || !ev.v.allFinite() || !ev.w.allFinite() || !ev.q.coeffs().allFinite()) {
+		return;
+	}
+	ctx->body.add_pose(ev);
+}
+
+xrt_pose
+Device::sensor_to_device() const
+{
+	std::lock_guard lk(dark_mutex);
+	return sensor_offset;
+}
+
+void
+Device::push_estimate(const xrt::auxiliary::fbt::Estimate &est)
+{
+	xrt_space_relation relation = {};
+	// Apps get told it is tracked. VRChat for one doesn't use the position
+	// otherwise. Who wants to know better can ask u_tracker_estimation_get_state().
+	relation.relation_flags = XRT_SPACE_RELATION_BITMASK_ALL;
+	const xrt_pose sensor = {
+	    .orientation = {float(est.q.x()), float(est.q.y()), float(est.q.z()), float(est.q.w())},
+	    .position = {float(est.p.x()), float(est.p.y()), float(est.p.z())},
+	};
+	relation.linear_velocity = {float(est.v.x()), float(est.v.y()), float(est.v.z())};
+	relation.angular_velocity = {float(est.w.x()), float(est.w.y()), float(est.w.z())};
+
+	std::lock_guard lk(dark_mutex);
+	xrt_vec3 arm;
+	xrt_vec3 tangential;
+	math_quat_rotate_vec3(&sensor.orientation, &sensor_offset.position, &arm);
+	math_vec3_cross(&relation.angular_velocity, &arm, &tangential);
+	math_vec3_accum(&tangential, &relation.linear_velocity);
+	math_pose_transform(&sensor, &sensor_offset, &relation.pose);
+
+	estimated.store(true, std::memory_order_relaxed);
+	easing_active = false;
+
+	int64_t latest_ts = 0;
+	xrt_space_relation latest = {};
+	if (m_relation_history_get_latest(relation_hist, &latest_ts, &latest) && est.t_ns <= latest_ts) {
+		return;
+	}
+	m_relation_history_push(relation_hist, &relation, est.t_ns);
+	// If it powers off while hidden, this is the pose to hold.
+	last_good = relation;
+	has_last_good = true;
+	history_tail = HistoryTail::LIVE;
+}
+
+void
+Device::end_estimate(const xrt::auxiliary::fbt::Handover &handover)
+{
+	if (!estimated.load(std::memory_order_relaxed)) {
+		return;
+	}
+	std::lock_guard lk(dark_mutex);
+	easing = handover;
+	easing_active = handover.duration_s > 0;
+	if (easing_active) {
+		// Worked out for the sensor. The two only differ by the easing's own
+		// rotation of the offset, which is tiny but would show as a jump.
+		xrt_quat to_sensor;
+		xrt_quat sensor;
+		xrt_vec3 arm;
+		math_quat_invert(&sensor_offset.orientation, &to_sensor);
+		math_quat_rotate(&last_good.pose.orientation, &to_sensor, &sensor);
+		math_quat_rotate_vec3(&sensor, &sensor_offset.position, &arm);
+		const xrt::auxiliary::fbt::Vec3 a(arm.x, arm.y, arm.z);
+		easing.dp += a - handover.dq.conjugate() * a;
+	}
+	estimated.store(false, std::memory_order_relaxed);
 }
 
 vr::ETrackedPropertyError
