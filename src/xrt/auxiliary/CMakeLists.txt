@@ -42,6 +42,9 @@ endif()
 # Tracking library.
 add_subdirectory(tracking)
 
+# Hidden body tracker estimation library.
+add_subdirectory(fbt)
+
 # Util library.
 add_subdirectory(util)
 

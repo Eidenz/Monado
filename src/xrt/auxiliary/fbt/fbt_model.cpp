@@ -1,0 +1,345 @@
+// Copyright 2026, Eidenz
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  Learned relation between a tracker and the rest of the body.
+ * @ingroup aux_fbt
+ */
+
+#include "fbt_model.hpp"
+
+#include <Eigen/Cholesky>
+
+#include <algorithm>
+#include <cmath>
+
+namespace xrt::auxiliary::fbt {
+
+Mat3
+heading_of(const Mat3 &r)
+{
+	// Devices look along -Z, the sign only has to be consistent.
+	const Vec3 f = -r.col(2);
+	Vec3 h(f.x(), 0, f.z());
+	if (h.norm() < 0.2) {
+		// Looking straight up or down: the top of the head points the way.
+		const Vec3 u = r.col(1);
+		h = Vec3(u.x(), 0, u.z()) * (f.y() < 0 ? 1.0 : -1.0);
+	}
+	const double n = h.norm();
+	if (n < 1e-6) {
+		return Mat3::Identity();
+	}
+	h /= n;
+	Mat3 out;
+	const Vec3 up = Vec3::UnitY();
+	out.col(2) = -h;
+	out.col(1) = up;
+	out.col(0) = up.cross(Vec3(-h));
+	return out;
+}
+
+namespace {
+
+struct Pose
+{
+	Mat3 r;
+	Vec3 p;
+};
+
+Pose
+pose_of(const Snapshot &s, int dev)
+{
+	return {s.q[dev].cast<double>().toRotationMatrix(), s.p[dev].cast<double>()};
+}
+
+/*
+ * Joints: p_t - p_hmd = sum w_r (p_r - p_hmd) + R_hmd a + sum R_r a_r + R_t b + up (c + g h)
+ */
+int
+joint_size(size_t refs)
+{
+	return int(4 * refs) + 3 + 3 + 2;
+}
+
+template <typename Derived>
+void
+joint_rows(const Pose &hmd, const std::vector<Pose> &refs, const Mat3 &rt, Eigen::MatrixBase<Derived> &a)
+{
+	int c = 0;
+	for (const Pose &r : refs) {
+		a.col(c++) = r.p - hmd.p;
+	}
+	a.template block<3, 3>(0, c) = hmd.r;
+	c += 3;
+	for (const Pose &r : refs) {
+		a.template block<3, 3>(0, c) = r.r;
+		c += 3;
+	}
+	a.template block<3, 3>(0, c) = rt;
+	c += 3;
+	a.col(c++) = Vec3::UnitY();
+	a.col(c++) = Vec3::UnitY() * hmd.p.y();
+}
+
+int
+feature_size(size_t refs, bool hip)
+{
+	return 20 + int(12 * refs) + (hip ? 21 : 0);
+}
+
+template <typename Derived>
+void
+put(Eigen::MatrixBase<Derived> &z, int &c, const Mat3 &m)
+{
+	for (int k = 0; k < 3; k++) {
+		z.template segment<3>(c) = m.col(k);
+		c += 3;
+	}
+}
+
+template <typename Derived>
+void
+features(const Pose &hmd, const std::vector<Pose> &refs, int hip_slot, const Mat3 &rt, const Mat3 &heading, Eigen::MatrixBase<Derived> &z)
+{
+	const Mat3 yt = heading.transpose();
+	int c = 0;
+	z[c++] = 1;
+	z[c++] = hmd.p.y();
+	put(z, c, yt * hmd.r);
+	put(z, c, yt * rt);
+	for (const Pose &r : refs) {
+		z.template segment<3>(c) = yt * (r.p - hmd.p);
+		c += 3;
+		put(z, c, yt * r.r);
+	}
+	if (hip_slot >= 0) {
+		const Pose &h = refs[size_t(hip_slot)];
+		const Mat3 wt = heading_of(h.r).transpose();
+		z.template segment<3>(c) = wt * (hmd.p - h.p);
+		c += 3;
+		put(z, c, wt * rt);
+		put(z, c, h.r.transpose() * rt);
+	}
+}
+
+} // namespace
+
+Vec3
+FittedModel::predict(const Snapshot &snap, const Quat &q, double *out_sigma) const
+{
+	const Pose hmd = pose_of(snap, kHmd);
+	std::vector<Pose> refs_now;
+	refs_now.reserve(ref_list.size());
+	int hip_slot = -1;
+	for (size_t i = 0; i < ref_list.size(); i++) {
+		refs_now.push_back(pose_of(snap, ref_list[i]));
+		if (ref_list[i] == hip) {
+			hip_slot = int(i);
+		}
+	}
+	const Mat3 rt = q.toRotationMatrix();
+
+	Eigen::Matrix<double, 3, Eigen::Dynamic, 0, 3, 80> a(3, joints.size());
+	joint_rows(hmd, refs_now, rt, a);
+	const Vec3 base = hmd.p + a * joints;
+
+	const Mat3 heading = heading_of(hmd.r);
+	Eigen::Matrix<double, Eigen::Dynamic, 1, 0, 256, 1> z(correction.rows());
+	features(hmd, refs_now, hip_slot, rt, heading, z);
+	const double leverage = std::max(0.0, z.dot(inverse * z));
+	const Vec3 corr = heading * (correction.transpose() * z);
+
+	// Leverage says how far the pose is from everything learned so far.
+	const double x = leverage / leverage_half;
+	const double trust = 1.0 / (1.0 + x * x);
+	if (out_sigma != nullptr) {
+		*out_sigma = sigma * std::sqrt(1.0 + 4.0 * std::min(leverage, 2.0));
+	}
+	return base + trust * corr;
+}
+
+bool
+SampleStore::add(const Snapshot &snap)
+{
+	if (!snap.has(kHmd)) {
+		return false;
+	}
+	std::lock_guard lk(mutex);
+
+	// Standing still teaches nothing new, and would drown everything else.
+	bool moved = snap.mask != last.mask || snap.t - last.t > 5.0 || snap.t < last.t;
+	for (int i = 0; i < kMaxDevices && !moved; i++) {
+		if (!snap.has(i)) {
+			continue;
+		}
+		moved = (snap.p[i] - last.p[i]).norm() > 0.015f || snap.q[i].angularDistance(last.q[i]) > 0.07f;
+	}
+	if (!moved) {
+		return false;
+	}
+	last = snap;
+
+	if (samples.size() < config.max_samples) {
+		samples.push_back(snap);
+		return true;
+	}
+	// Full: make room among the older ones, but keep a bit of everything.
+	rng = rng * 1664525u + 1013904223u;
+	const size_t victim = (uint64_t(rng) * (samples.size() * 3 / 4)) >> 32;
+	samples.erase(samples.begin() + long(victim));
+	samples.push_back(snap);
+	return true;
+}
+
+void
+SampleStore::drop_device(int dev)
+{
+	std::lock_guard lk(mutex);
+	for (Snapshot &s : samples) {
+		s.mask &= ~(1u << dev);
+	}
+}
+
+void
+SampleStore::clear()
+{
+	std::lock_guard lk(mutex);
+	samples.clear();
+	last = {};
+}
+
+size_t
+SampleStore::size()
+{
+	std::lock_guard lk(mutex);
+	return samples.size();
+}
+
+int
+SampleStore::count(DeviceMask mask)
+{
+	std::lock_guard lk(mutex);
+	return int(std::count_if(samples.begin(), samples.end(),
+	                         [mask](const Snapshot &s) { return (s.mask & mask) == mask; }));
+}
+
+std::shared_ptr<const FittedModel>
+SampleStore::fit(int target, DeviceMask refs, int hip, double now)
+{
+	const DeviceMask need = refs | (1u << target) | (1u << kHmd);
+	std::vector<Snapshot> use;
+	{
+		std::lock_guard lk(mutex);
+		use.reserve(samples.size());
+		for (const Snapshot &s : samples) {
+			if ((s.mask & need) == need) {
+				use.push_back(s);
+			}
+		}
+	}
+	const int n = int(use.size());
+	if (n < config.min_samples) {
+		return nullptr;
+	}
+
+	auto m = std::make_shared<FittedModel>();
+	m->target = target;
+	m->refs = refs;
+	m->samples = n;
+	m->fit_time = now;
+	m->leverage_half = config.leverage_half;
+	int hip_slot = -1;
+	for (int i = 1; i < kMaxDevices; i++) {
+		if ((refs >> i) & 1) {
+			if (i == hip) {
+				hip_slot = int(m->ref_list.size());
+			}
+			m->ref_list.push_back(i);
+		}
+	}
+	m->hip = hip_slot >= 0 ? hip : 0;
+
+	const int jd = joint_size(m->ref_list.size());
+	const int fd = feature_size(m->ref_list.size(), hip_slot >= 0);
+
+	// Everything per sample once, both layers and the reweighting reuse it.
+	Eigen::MatrixXd ja(3 * n, jd);
+	Eigen::VectorXd jb(3 * n);
+	Eigen::MatrixXd z(n, fd);
+	std::vector<Mat3> headings(static_cast<size_t>(n));
+	Eigen::VectorXd recency(n);
+	std::vector<Pose> refs_now;
+	for (int i = 0; i < n; i++) {
+		const Snapshot &s = use[size_t(i)];
+		const Pose hmd = pose_of(s, kHmd);
+		const Pose t = pose_of(s, target);
+		refs_now.clear();
+		for (int r : m->ref_list) {
+			refs_now.push_back(pose_of(s, r));
+		}
+		Eigen::Matrix<double, 3, Eigen::Dynamic, 0, 3, 80> a(3, jd);
+		joint_rows(hmd, refs_now, t.r, a);
+		ja.middleRows<3>(3 * i) = a;
+		jb.segment<3>(3 * i) = t.p - hmd.p;
+		headings[size_t(i)] = heading_of(hmd.r);
+		Eigen::Matrix<double, Eigen::Dynamic, 1, 0, 256, 1> zi(fd);
+		features(hmd, refs_now, hip_slot, t.r, headings[size_t(i)], zi);
+		z.row(i) = zi.transpose();
+		recency[i] = std::max(0.15, std::exp(-(now - s.t) / config.forget_s));
+	}
+
+	Eigen::VectorXd w = recency;
+	Eigen::MatrixXd y(n, 3);
+	Eigen::VectorXd err(n);
+	Eigen::MatrixXd g;
+	for (int pass = 0; pass < 2; pass++) {
+		const double wsum = w.sum();
+
+		Eigen::VectorXd sw3(3 * n);
+		for (int i = 0; i < n; i++) {
+			sw3.segment<3>(3 * i).setConstant(std::sqrt(w[i]));
+		}
+		const Eigen::MatrixXd wa = sw3.asDiagonal() * ja;
+		Eigen::MatrixXd gj = Eigen::MatrixXd::Zero(jd, jd);
+		gj.selfadjointView<Eigen::Lower>().rankUpdate(wa.transpose());
+		gj.diagonal().array() += config.joint_ridge * wsum;
+		const Eigen::LLT<Eigen::MatrixXd> lj(gj.selfadjointView<Eigen::Lower>());
+		if (lj.info() != Eigen::Success) {
+			return nullptr;
+		}
+		m->joints = lj.solve(wa.transpose() * (sw3.asDiagonal() * jb));
+
+		const Eigen::VectorXd rj = jb - ja * m->joints;
+		for (int i = 0; i < n; i++) {
+			y.row(i) = (headings[size_t(i)].transpose() * rj.segment<3>(3 * i)).transpose();
+		}
+
+		const Eigen::VectorXd sw = w.array().sqrt();
+		const Eigen::MatrixXd wz = sw.asDiagonal() * z;
+		g = Eigen::MatrixXd::Zero(fd, fd);
+		g.selfadjointView<Eigen::Lower>().rankUpdate(wz.transpose());
+		g.diagonal().array() += config.ridge * wsum;
+		g(0, 0) += (1e-9 - config.ridge) * wsum;
+		const Eigen::LLT<Eigen::MatrixXd> lz(g.selfadjointView<Eigen::Lower>());
+		if (lz.info() != Eigen::Success) {
+			return nullptr;
+		}
+		m->correction = lz.solve(wz.transpose() * (sw.asDiagonal() * y));
+		m->inverse = lz.solve(Eigen::MatrixXd::Identity(fd, fd));
+
+		err = (y - z * m->correction).rowwise().norm();
+		const double var = (w.array() * err.array().square()).sum() / wsum;
+		m->sigma = std::max(0.004, std::sqrt(var / 3.0));
+		const double knee = config.huber * std::sqrt(var);
+		for (int i = 0; i < n; i++) {
+			w[i] = recency[i] * (err[i] > knee ? knee / err[i] : 1.0);
+		}
+	}
+	if (!m->joints.allFinite() || !m->correction.allFinite() || !m->inverse.allFinite()) {
+		return nullptr;
+	}
+	return m;
+}
+
+} // namespace xrt::auxiliary::fbt

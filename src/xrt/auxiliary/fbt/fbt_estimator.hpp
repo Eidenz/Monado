@@ -1,0 +1,249 @@
+// Copyright 2026, Eidenz
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  Keeps body trackers going while the base stations can't see them.
+ * @ingroup aux_fbt
+ */
+
+#pragma once
+
+#include "fbt_ins.hpp"
+#include "fbt_model.hpp"
+#include "fbt_types.hpp"
+
+#include <array>
+#include <condition_variable>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace xrt::auxiliary::fbt {
+
+struct Config
+{
+	ModelConfig model;
+	InsConfig ins;
+
+	bool use_imu{true};
+	bool use_model{true};
+	//! Treat sudden jumps of a tracked pose as if the tracker was hidden.
+	bool guard{false};
+
+	//! A model that is off by more than this isn't used, meters per axis.
+	double max_sigma{0.16};
+	//! The model's error lasts this long, it can't be averaged away faster.
+	double model_corr_s{1.2};
+	//! Same without samples, where the model has to follow the motion alone.
+	double model_corr_noimu_s{0.02};
+	//! Pull of the model on a tracker that isn't moving, 0 for none.
+	double rest_pull{0.02};
+	double stance_sigma{0.04};
+	//! Only this close above the lowest height seen can it be a foot on the ground.
+	double stance_height{0.12};
+	//! How long samples alone are trusted with the position.
+	double alone_s{0.4};
+	//! Distance from the model, in sigmas, that shakes the filter's confidence.
+	double doubt_sigmas{12};
+	double doubt_p{0.15};
+	double doubt_v{0.8};
+	//! Let hidden trackers lean on the estimate of a hidden hip tracker.
+	bool chain_hip{true};
+
+	double refit_s{10};
+	double learn_hz{10};
+	double settle_s{0.4};
+
+	double confirm_s{0.04};
+	double confirm_far_s{0.6};
+	double far_m{0.35};
+	double blend_speed{1.5};
+	double blend_min_s{0.12};
+	double blend_max_s{1.0};
+
+	double guard_jump_m{0.07};
+
+	//! Set one value by name, for experiments. @return false if unknown.
+	bool
+	set(const std::string &name, double value);
+};
+
+/*!
+ * Eases from the estimate back to the tracked pose. Lives with whoever hands
+ * out the tracked poses, so those don't have to wait for the estimator.
+ */
+struct Handover
+{
+	int64_t start_ns{0};
+	double duration_s{0};
+	Vec3 dp{Vec3::Zero()};
+	Quat dq{Quat::Identity()};
+
+	//! @return false once it is over.
+	bool
+	apply(int64_t t_ns, Quat &q, Vec3 &p, Vec3 &v) const;
+};
+
+class Estimator
+{
+public:
+	/*!
+	 * @param background  Fit models on a thread of its own. Off, everything
+	 *                    happens in @ref tick and repeats exactly.
+	 */
+	Estimator(const Config &config, bool background);
+	~Estimator();
+
+	void
+	set_device(int dev, Kind kind);
+	//! Positions before and after don't compare, start learning again.
+	void
+	room_changed();
+
+	void
+	on_pose(const PoseEvent &ev);
+	void
+	on_imu(const ImuEvent &ev);
+	//! Run every few milliseconds, after feeding everything that arrived.
+	void
+	tick(int64_t now_ns);
+
+	const Estimate &
+	estimate(int dev) const
+	{
+		return devices[size_t(dev)].out;
+	}
+
+	//! @return true once per return to the tracked pose.
+	bool
+	take_handover(int dev, Handover &out);
+
+	//! Which device is worn on the hips, 0 if not known yet.
+	int
+	hip() const
+	{
+		return hip_dev;
+	}
+
+	struct Info
+	{
+		Kind kind{Kind::NONE};
+		int samples{0};
+		double model_sigma{0};
+		double recent_error{0};
+		ImuCalibration::Result imu;
+		double imu_rate{0};
+		int losses{0};
+		int guards{0};
+		int dropped{0};
+	};
+	Info
+	info(int dev);
+
+private:
+	using ModelKey = std::pair<int, DeviceMask>;
+	using ModelPtr = std::shared_ptr<const FittedModel>;
+
+	struct HipVotes
+	{
+		int n{0};
+		Vec3 mean{Vec3::Zero()};
+		double var{0};
+	};
+
+	struct Device
+	{
+		Kind kind{Kind::NONE};
+		bool have_pose{false};
+		PoseEvent pose;       //!< The newest report, whatever its state.
+		PoseEvent good;       //!< The newest tracked one.
+		double ok_since{0};   //!< Start of the current tracked stretch, seconds.
+		bool hidden{false};   //!< We are standing in for it.
+		double hidden_since{0};
+		double unanchored_since{0};
+		double return_since{0};
+		double last_far{0};
+		Ins ins{InsConfig{}};
+		SampleClock clock;
+		RailDetector rail;
+		ImuCalibration calibration;
+		ImuCalibration::Result imu;
+		double next_calibration{0};
+		double last_imu{-1};
+		double imu_rate{0};
+		double last_pose_fix{0};
+		double last_model_fix{0};
+		double floor{1e9};
+		double reach{0}; //!< Furthest from the head so far.
+		double error_ema{0};
+		double error_var{0};
+		bool error_known{false};
+		double misfit_since{0};
+		HipVotes votes;
+		Estimate out;
+		Handover handover;
+		bool handover_ready{false};
+		int losses{0};
+		int guards{0};
+		int dropped{0};
+	};
+
+	struct FitRequest
+	{
+		ModelKey key;
+		int hip;
+		double now;
+		int generation;
+	};
+
+	bool
+	imu_live(const Device &d, double now) const;
+	void
+	hide(int dev, double now);
+	void
+	show(int dev, double now, bool blend);
+	bool
+	ready(int dev, DeviceMask refs, double now);
+	void
+	learn(double now);
+	void
+	vote_hip(double now);
+	void
+	tick_hidden(int dev, double now);
+	bool
+	predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma);
+	//! Where everything tracked was at a given moment, close to now.
+	Snapshot
+	snapshot(double now, double at, int except, bool with_estimated_hip) const;
+	ModelPtr
+	find_model(int target, DeviceMask available, double now);
+	void
+	want_model(int target, DeviceMask refs, double now, double max_age);
+	void
+	run_fits();
+	void
+	forget_device(int dev);
+
+	Config config;
+	std::array<Device, kMaxDevices> devices;
+	SampleStore store;
+	int hip_dev{0};
+	double next_learn{0};
+	double next_vote{0};
+	double next_refit{0};
+
+	std::mutex fit_mutex;
+	std::condition_variable fit_cv;
+	std::map<ModelKey, ModelPtr> models;
+	std::map<ModelKey, double> requested;
+	std::vector<FitRequest> queue;
+	int generation{0};
+	bool background;
+	bool quit{false};
+	std::thread worker;
+};
+
+} // namespace xrt::auxiliary::fbt

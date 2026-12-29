@@ -10,6 +10,11 @@
 add_subdirectory(helpers)
 add_subdirectory(common)
 
+# Replays tracker recordings through the hidden tracker estimation
+if(XRT_HAVE_LINUX AND NOT ANDROID)
+	add_subdirectory(fbt_replay)
+endif()
+
 # Monado management library
 if(XRT_FEATURE_SERVICE AND XRT_HAVE_LINUX)
 	add_subdirectory(libmonado)

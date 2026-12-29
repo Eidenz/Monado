@@ -1,0 +1,138 @@
+// Copyright 2026, Eidenz
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  Learned relation between a tracker and the rest of the body.
+ *
+ * Two layers, both linear and both solved in one go from the samples seen while
+ * everything was tracked:
+ *
+ * - Joints: the tracker is held by the other devices as if through ball joints.
+ *   Few numbers, turns with the body, so it also holds in poses never seen.
+ * - Correction: a ridge regression on what the joints get wrong, from the
+ *   directions of everything as seen from the head and from the hips. Better in
+ *   poses it knows, and faded out in the ones it doesn't.
+ *
+ * The regression on all devices at once follows the work of the OpenUT project
+ * (https://github.com/Rytaryu/OpenUT, MIT), no code is taken from it.
+ *
+ * @ingroup aux_fbt
+ */
+
+#pragma once
+
+#include "fbt_types.hpp"
+
+#include <array>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace xrt::auxiliary::fbt {
+
+using DeviceMask = uint32_t;
+
+//! Where every device was at one moment, only the ones in the mask are valid.
+struct Snapshot
+{
+	double t{0}; //!< Seconds.
+	DeviceMask mask{0};
+	std::array<Eigen::Quaternionf, kMaxDevices> q;
+	std::array<Eigen::Vector3f, kMaxDevices> p;
+
+	bool
+	has(int dev) const
+	{
+		return (mask >> dev) & 1;
+	}
+};
+
+struct ModelConfig
+{
+	double ridge{1e-3};
+	double joint_ridge{1e-4};
+	//! Leverage at which the correction counts half.
+	double leverage_half{1.0};
+	int min_samples{250};
+	size_t max_samples{6000};
+	//! Forgetting time, seconds: straps move over a session.
+	double forget_s{2400};
+	//! Residuals above this many sigmas count less.
+	double huber{2.0};
+};
+
+//! Predicts one tracker from one set of other devices.
+class FittedModel
+{
+public:
+	int target{0};
+	DeviceMask refs{0};
+	int hip{0}; //!< Device worn on the hips or 0 if unknown.
+	int samples{0};
+	double fit_time{0};
+	double sigma{1}; //!< Typical error per axis on the samples, meters.
+
+	/*!
+	 * @param snap  Needs the headset and all of @ref refs.
+	 * @param q     The tracker's own rotation.
+	 * @param out_sigma  Expected error per axis, grows in unknown poses.
+	 */
+	Vec3
+	predict(const Snapshot &snap, const Quat &q, double *out_sigma) const;
+
+private:
+	friend class SampleStore;
+	std::vector<int> ref_list;
+	Eigen::VectorXd joints;
+	Eigen::MatrixXd correction; //!< features x 3
+	Eigen::MatrixXd inverse;    //!< For the leverage.
+	double leverage_half{1};
+};
+
+/*!
+ * Remembers poses while they are tracked and fits models from them. Adding is
+ * cheap, fitting takes milliseconds and may run on another thread.
+ */
+class SampleStore
+{
+public:
+	explicit SampleStore(const ModelConfig &config) : config(config) {}
+
+	//! Kept only if it differs from the previous one.
+	bool
+	add(const Snapshot &snap);
+
+	//! Forget one device, after it was taken off or moved on the body.
+	void
+	drop_device(int dev);
+
+	void
+	clear();
+
+	size_t
+	size();
+
+	//! How many samples hold all of these devices.
+	int
+	count(DeviceMask mask);
+
+	//! @return null with too few samples.
+	std::shared_ptr<const FittedModel>
+	fit(int target, DeviceMask refs, int hip, double now);
+
+private:
+	ModelConfig config;
+	std::mutex mutex;
+	std::vector<Snapshot> samples;
+	Snapshot last{};
+	uint32_t rng{12345};
+};
+
+/*!
+ * The heading of a rotation: a rotation about the up axis only, that keeps
+ * working when looking straight up or down.
+ */
+Mat3
+heading_of(const Mat3 &r);
+
+} // namespace xrt::auxiliary::fbt
