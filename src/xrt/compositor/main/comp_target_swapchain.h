@@ -188,6 +188,20 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
 void
 comp_target_swapchain_cleanup(struct comp_target_swapchain *cts);
 
+/*!
+ * Destroy the @p VkSurface and everything made from it, but keep what is needed
+ * for frame timing. After this the target isn't ready, until the "subclass" sets
+ * a new surface.
+ *
+ * The GPU must be done with the images.
+ *
+ * @protected @memberof comp_target_swapchain
+ *
+ * @ingroup comp_main
+ */
+void
+comp_target_swapchain_release_surface(struct comp_target_swapchain *cts);
+
 
 #ifdef __cplusplus
 }
