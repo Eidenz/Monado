@@ -28,7 +28,7 @@ constexpr double kPairSpacing = 0.02;
 } // namespace
 
 void
-ImuCalibration::add_pose(double t, const Quat &q)
+ImuCalibration::add_pose(double t, const Quat &q, const Vec3 &p)
 {
 	if (!poses.empty()) {
 		if (t <= poses.back().t) {
@@ -47,7 +47,7 @@ ImuCalibration::add_pose(double t, const Quat &q)
 			}
 		}
 	}
-	poses.push_back({t, q, gap_pending});
+	poses.push_back({t, q, p, gap_pending});
 	gap_pending = false;
 	while (poses.back().t - poses.front().t > kCalibrationWindow) {
 		poses.pop_front();
@@ -282,13 +282,301 @@ ImuCalibration::solve(bool snap) const
 }
 
 
+bool
+ImuCalibration::compare(double t0, double t1, const Result &cal, SensorWindow &out) const
+{
+	constexpr double kEdge = 0.02;  // Around the ends, for the speeds there.
+	constexpr double kChunk = 0.05; // Short enough for rotations to add up.
+	if (poses.size() < 5 || imus.size() < 5 || poses.back().t < t1 + kEdge || poses.front().t > t0 - kEdge) {
+		return false;
+	}
+	size_t k = poses.size() - 1;
+	for (; k > 0 && poses[k].t > t0 - kEdge; k--) {
+		if (poses[k].after_gap) {
+			return false;
+		}
+	}
+	const size_t first = k;
+	size_t hint = first;
+	auto pose_at = [&](double t, Quat &q, Vec3 &p) {
+		while (hint + 2 < poses.size() && poses[hint + 1].t < t) {
+			hint++;
+		}
+		const PoseEntry &a = poses[hint];
+		const PoseEntry &b = poses[hint + 1];
+		const double f = std::clamp((t - a.t) / std::max(b.t - a.t, 1e-9), 0.0, 1.0);
+		q = a.q.slerp(f, b.q);
+		p = a.p + f * (b.p - a.p);
+	};
+	auto speed_at = [&](double t) {
+		Quat q;
+		Vec3 a;
+		Vec3 b;
+		hint = first;
+		pose_at(t - kEdge, q, a);
+		pose_at(t + kEdge, q, b);
+		return Vec3((b - a) / (2 * kEdge));
+	};
+
+	auto it = imus.end();
+	while (it != imus.begin() && std::prev(it)->t - cal.delay_s > t0) {
+		--it;
+	}
+	if (it == imus.begin()) {
+		return false;
+	}
+
+	out = {};
+	out.t = t1;
+	hint = first;
+	double last = t0;
+	double total = 0;
+	Quat chunk_q;
+	Vec3 unused;
+	pose_at(t0, chunk_q, unused);
+	double chunk_t = t0;
+	Vec3 chunk_turn = Vec3::Zero();
+	Vec3 mean_f = Vec3::Zero();
+	Vec3 mean_u = Vec3::Zero();
+	bool done = false;
+	for (; !done; ++it) {
+		if (it == imus.end()) {
+			return false;
+		}
+		const double at = it->t - cal.delay_s;
+		if (at - last > 0.015) {
+			return false;
+		}
+		const double t = std::min(at, t1);
+		done = at >= t1;
+		const double dt = t - last;
+		if (dt <= 0) {
+			continue;
+		}
+		Quat q;
+		pose_at(0.5 * (last + t), q, unused);
+		const Mat3 r = q.toRotationMatrix();
+		const Vec3 acc = cal.accel_scale * (cal.axes * it->acc);
+		const Vec3 gyr = cal.gyro_scale * (cal.axes * it->gyr);
+		for (int c = 0; c < 3; c++) {
+			out.felt.block<3, 3>(0, 3 * c) += dt * acc[c] * r;
+		}
+		out.felt.block<3, 3>(0, 9) += dt * r;
+		mean_f += dt * r.col(2);
+		mean_u += dt * r.col(1);
+		total += dt;
+		chunk_turn += dt * gyr;
+		last = t;
+		if (t - chunk_t >= kChunk) {
+			Quat now;
+			pose_at(t, now, unused);
+			const double span = t - chunk_t;
+			Eigen::Vector4d x;
+			x << chunk_turn / span, 1.0;
+			const Vec3 rate = quat_log(chunk_q.conjugate() * now) / span;
+			out.rate_h += x * x.transpose();
+			out.rate_g += x * rate.transpose();
+			chunk_q = now;
+			chunk_t = t;
+			chunk_turn.setZero();
+		}
+	}
+	if (total < 0.9 * (t1 - t0) || mean_f.norm() < 1e-6 || mean_u.norm() < 1e-6) {
+		return false;
+	}
+	out.felt /= total;
+	out.moved = (speed_at(t1) - speed_at(t0)) / (t1 - t0);
+	out.turn.col(2) = mean_f.normalized();
+	out.turn.col(0) = mean_u.cross(mean_f).normalized();
+	out.turn.col(1) = out.turn.col(2).cross(out.turn.col(0));
+	return out.felt.allFinite() && out.moved.allFinite() && out.turn.allFinite();
+}
+
+
+/*
+ *
+ * Tuning
+ *
+ */
+
+void
+SensorTuner::add(int dev, const SensorWindow &w)
+{
+	// Which way is up for the device, and which way it faces.
+	const Vec3 up = w.turn.row(1).transpose();
+	int view = 0;
+	for (int i = 0; i < 3; i++) {
+		view = view * 4 + std::clamp(int((up[i] + 1) * 2), 0, 3);
+	}
+	int side = 0;
+	up.cwiseAbs().minCoeff(&side);
+	const Vec3 f = w.turn.col(side);
+	view = view * 8 + std::clamp(int((std::atan2(f.x(), f.z()) + M_PI) / (M_PI / 4)), 0, 7);
+
+	std::deque<SensorWindow> &list = windows[size_t(dev)][view];
+	list.push_back(w);
+	while (int(list.size()) > config.per_view) {
+		list.pop_front();
+	}
+}
+
+void
+SensorTuner::drop_device(int dev)
+{
+	windows[size_t(dev)].clear();
+	tunings[size_t(dev)] = {};
+}
+
+void
+SensorTuner::clear()
+{
+	for (int i = 0; i < kMaxDevices; i++) {
+		drop_device(i);
+	}
+	tilt.setZero();
+}
+
+int
+SensorTuner::count(int dev) const
+{
+	int n = 0;
+	for (const auto &[view, list] : windows[size_t(dev)]) {
+		n += int(list.size());
+	}
+	return n;
+}
+
+Vec3
+SensorTuner::gravity() const
+{
+	return kGravity * Vec3(tilt.x(), 1, tilt.y()).normalized();
+}
+
+double
+SensorTuner::tilt_deg() const
+{
+	return std::atan(tilt.norm()) * 180 / M_PI;
+}
+
+void
+SensorTuner::solve()
+{
+	using Mat12 = Eigen::Matrix<double, 12, 12>;
+	using Vec12 = Eigen::Matrix<double, 12, 1>;
+	using Cross = Eigen::Matrix<double, 12, 2>;
+
+	std::array<Vec12, kMaxDevices> x; // Difference to a perfect sensor.
+	Mat12 prior = Mat12::Zero();
+	for (int i = 0; i < 12; i++) {
+		const double s = i >= 9 ? config.offset : (i % 4 == 0 ? config.scale : config.misaligned);
+		prior(i, i) = 1 / (s * s);
+	}
+	auto from_tuning = [](const SensorTuning &s) {
+		Vec12 v;
+		for (int c = 0; c < 3; c++) {
+			v.segment<3>(3 * c) = s.accel.col(c) - Vec3::Unit(c);
+		}
+		v.tail<3>() = s.accel_offset;
+		return v;
+	};
+	for (int d = 0; d < kMaxDevices; d++) {
+		x[size_t(d)] = from_tuning(tunings[size_t(d)]);
+	}
+	Vec12 perfect = Vec12::Zero();
+	perfect[0] = perfect[4] = perfect[8] = 1;
+
+	bool any = false;
+	for (int pass = 0; pass < 4; pass++) {
+		std::array<Eigen::LLT<Mat12>, kMaxDevices> lh;
+		std::array<Cross, kMaxDevices> cross;
+		std::array<Vec12, kMaxDevices> rhs;
+		// Everybody's say on the tilt, with their own part taken out.
+		Eigen::Matrix2d ht = Eigen::Matrix2d::Identity() / (config.tilt * config.tilt);
+		Eigen::Vector2d gt = Eigen::Vector2d::Zero();
+		for (int d = 0; d < kMaxDevices; d++) {
+			if (windows[size_t(d)].empty()) {
+				continue;
+			}
+			any = true;
+			Mat12 h = prior;
+			cross[size_t(d)].setZero();
+			rhs[size_t(d)].setZero();
+			for (const auto &[view, list] : windows[size_t(d)]) {
+				for (const SensorWindow &w : list) {
+					// felt * (perfect + x) = moved + g + g * tilt
+					const Vec3 off = w.moved + Vec3(0, kGravity, 0) - w.felt * perfect;
+					const Vec3 left =
+					    off + kGravity * Vec3(tilt.x(), 0, tilt.y()) - w.felt * x[size_t(d)];
+					const double n = left.norm();
+					const double limit = 1.5 * config.noise;
+					const double weight =
+					    (n > limit ? limit / n : 1.0) / (config.noise * config.noise);
+					Eigen::Matrix<double, 3, 2> tt = Eigen::Matrix<double, 3, 2>::Zero();
+					tt(0, 0) = -kGravity;
+					tt(2, 1) = -kGravity;
+					h.noalias() += weight * w.felt.transpose() * w.felt;
+					cross[size_t(d)].noalias() += weight * w.felt.transpose() * tt;
+					rhs[size_t(d)].noalias() += weight * w.felt.transpose() * off;
+					ht += weight * tt.transpose() * tt;
+					gt += weight * tt.transpose() * off;
+				}
+			}
+			lh[size_t(d)].compute(h);
+			ht -= cross[size_t(d)].transpose() * lh[size_t(d)].solve(cross[size_t(d)]);
+			gt -= cross[size_t(d)].transpose() * lh[size_t(d)].solve(rhs[size_t(d)]);
+		}
+		if (!any) {
+			return;
+		}
+		tilt = ht.ldlt().solve(gt);
+		for (int d = 0; d < kMaxDevices; d++) {
+			if (!windows[size_t(d)].empty()) {
+				x[size_t(d)] = lh[size_t(d)].solve(rhs[size_t(d)] - cross[size_t(d)] * tilt);
+			}
+		}
+	}
+	if (!tilt.allFinite()) {
+		tilt.setZero();
+	}
+
+	for (int d = 0; d < kMaxDevices; d++) {
+		if (windows[size_t(d)].empty() || !x[size_t(d)].allFinite()) {
+			continue;
+		}
+		SensorTuning &out = tunings[size_t(d)];
+		for (int c = 0; c < 3; c++) {
+			out.accel.col(c) = Vec3::Unit(c) + x[size_t(d)].segment<3>(3 * c);
+		}
+		out.accel_offset = x[size_t(d)].tail<3>();
+
+		Eigen::Matrix4d h = Eigen::Matrix4d::Zero();
+		Eigen::Matrix<double, 4, 3> g = Eigen::Matrix<double, 4, 3>::Zero();
+		for (const auto &[view, list] : windows[size_t(d)]) {
+			for (const SensorWindow &w : list) {
+				h += w.rate_h;
+				g += w.rate_g;
+			}
+		}
+		// Against a perfect one again. The offset is left to the filter.
+		g -= h.leftCols<3>();
+		const double k = config.gyro_noise / config.gyro_off;
+		h.diagonal().head<3>().array() += k * k;
+		h(3, 3) += std::pow(config.gyro_noise / 0.05, 2);
+		const Eigen::Matrix<double, 4, 3> y = h.ldlt().solve(g);
+		if (y.allFinite()) {
+			out.gyro = Mat3::Identity() + y.topRows<3>().transpose();
+		}
+	}
+}
+
+
 /*
  *
  * Sample clock
  *
  */
 
-double
+std::optional<double>
 SampleClock::map(double sample_time, double arrival_s)
 {
 	if (started && sample_time == last_sample) {
@@ -297,12 +585,29 @@ SampleClock::map(double sample_time, double arrival_s)
 		return last_out;
 	}
 	const double seen = arrival_s - sample_time;
-	if (!started || std::abs(seen - offset) > 0.5 || sample_time < last_sample - 0.5) {
+	if (started && (seen < offset - 0.008 || seen > offset + 0.5)) {
+		// After a gap in the radio link the driver gets one stamp wrong, by as
+		// much as the gap. A clock that really changed stays that way.
+		if (++odd < 50) {
+			return std::nullopt;
+		}
+		started = false;
+	}
+	odd = 0;
+	if (!started) {
 		started = true;
 		offset = seen;
+		latest_count = 0;
 	} else {
 		// Deliveries are only ever late: follow the earliest, let go slowly.
 		offset = std::min(offset + 2e-5 * std::max(0.0, sample_time - last_sample), seen);
+	}
+	latest_least = latest_count == 0 ? seen : std::min(latest_least, seen);
+	if (++latest_count >= 500) {
+		if (latest_least > offset + 0.004) {
+			offset = latest_least; // Nothing was this early in a while, it was a mistake.
+		}
+		latest_count = 0;
 	}
 	last_sample = sample_time;
 	last_out = sample_time + offset;
@@ -345,7 +650,7 @@ Ins::reset(double t0, const Quat &q0, const Vec3 &p0, const Vec3 &v0)
 	if (have_bias) {
 		cov.block<6, 6>(9, 9) = old.block<6, 6>(9, 9);
 	} else {
-		cov.diagonal().segment<3>(9).setConstant(0.3 * 0.3);
+		cov.diagonal().segment<3>(9).setConstant(0.5 * 0.5);
 		cov.diagonal().segment<3>(12).setConstant(0.02 * 0.02);
 		have_bias = true;
 	}
@@ -381,7 +686,7 @@ Ins::imu(double t1, const Vec3 &acc, const Vec3 &gyr, bool clipped)
 	const Vec3 g = gyr - gyro_bias;
 
 	const Quat mid = q * quat_exp(0.5 * dt * g);
-	const Vec3 aw = mid * a - Vec3(0, kGravity, 0);
+	const Vec3 aw = mid * a - gravity;
 	p += v * dt + 0.5 * dt * dt * aw;
 	v += aw * dt;
 	q = (q * quat_exp(dt * g)).normalized();
@@ -424,7 +729,7 @@ Ins::propagate(double dt, const Vec3 &acc, const Vec3 &gyr)
 
 	cov = (f * cov * f.transpose()).eval();
 
-	const double excess = (acc - r.transpose() * Vec3(0, kGravity, 0)).norm();
+	const double excess = (acc - r.transpose() * gravity).norm();
 	const double na = config.accel_noise * config.accel_noise * dt +
 	                  std::pow(config.accel_rel * excess, 2) * dt * 0.1;
 	const double ng = config.gyro_noise * config.gyro_noise * dt +
@@ -445,6 +750,8 @@ Ins::coast(double t1)
 	const double keep = std::exp(-dt / config.coast_damping_s);
 	p += v * config.coast_damping_s * (1 - keep);
 	v *= keep;
+	const Vec3 turned = w * config.coast_damping_s * (1 - keep);
+	q = (quat_exp(turned) * q).normalized();
 	w *= keep;
 	t = t1;
 
@@ -454,6 +761,7 @@ Ins::coast(double t1)
 	cov = (f * cov * f.transpose()).eval();
 	const double step = std::min(dt, 0.1);
 	cov.diagonal().segment<3>(3).array() += config.coast_accel * config.coast_accel * step * 0.1;
+	cov.diagonal().segment<3>(6).array() += 0.25 * turned.squaredNorm() + 0.3 * step * step;
 	pend_dt = 0;
 	pend_clipped = 0;
 	pend_acc.setZero();
@@ -609,6 +917,39 @@ Ins::clamp_distance(const Vec3 &from, double max)
 }
 
 void
+Ins::set_gravity(const Vec3 &g, double offset)
+{
+	gravity = g;
+	if (offset > 0) {
+		accel_bias.setZero();
+		cov.block<15, 3>(0, 9).setZero();
+		cov.block<3, 15>(9, 0).setZero();
+		cov.diagonal().segment<3>(9).setConstant(offset * offset);
+	}
+}
+
+bool
+Ins::level()
+{
+	Vec3 mean = Vec3::Zero();
+	int n = 0;
+	for (auto it = recent.rbegin(); it != recent.rend() && recent.back().t - it->t < 0.12; ++it) {
+		mean += it->acc;
+		n++;
+	}
+	if (n < 15 || mean.norm() < 0.5 * n * kGravity) {
+		return false;
+	}
+	const Vec3 up = q * (mean / n - accel_bias);
+	q = (Quat::FromTwoVectors(up, gravity) * q).normalized();
+	cov.block<15, 3>(0, 6).setZero();
+	cov.block<3, 15>(6, 0).setZero();
+	cov.diagonal().segment<3>(6).setConstant(0.08 * 0.08);
+	cov.diagonal().segment<3>(3).array() += 0.3 * 0.3;
+	return true;
+}
+
+void
 Ins::doubt(double sigma_p, double sigma_v)
 {
 	cov.diagonal().segment<3>(0).array() += sigma_p * sigma_p;
@@ -643,7 +984,7 @@ Ins::still(double window, double max_gyro, double max_accel) const
 	mean /= n;
 	// Against the direction of gravity too: at the end of a swing nothing turns
 	// or shakes for a moment, but it is well on its way back.
-	const double off = (q * (mean - accel_bias) - Vec3(0, kGravity, 0)).norm();
+	const double off = (q * (mean - accel_bias) - gravity).norm();
 	if (off > max_accel) {
 		return false;
 	}

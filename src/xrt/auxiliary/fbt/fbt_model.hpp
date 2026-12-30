@@ -68,23 +68,26 @@ public:
 	int target{0};
 	DeviceMask refs{0};
 	int hip{0}; //!< Device worn on the hips or 0 if unknown.
+	//! Doesn't know the tracker's own rotation, and predicts that as well.
+	bool blind{false};
 	int samples{0};
 	double fit_time{0};
 	double sigma{1}; //!< Typical error per axis on the samples, meters.
 
 	/*!
 	 * @param snap  Needs the headset and all of @ref refs.
-	 * @param q     The tracker's own rotation.
+	 * @param q     The tracker's own rotation, not used by blind ones.
 	 * @param out_sigma  Expected error per axis, grows in unknown poses.
+	 * @param out_q  The rotation, only from blind ones.
 	 */
 	Vec3
-	predict(const Snapshot &snap, const Quat &q, double *out_sigma) const;
+	predict(const Snapshot &snap, const Quat &q, double *out_sigma, Quat *out_q = nullptr) const;
 
 private:
 	friend class SampleStore;
 	std::vector<int> ref_list;
 	Eigen::VectorXd joints;
-	Eigen::MatrixXd correction; //!< features x 3
+	Eigen::MatrixXd correction; //!< features x 3, blind ones have 6 more for the rotation
 	Eigen::MatrixXd inverse;    //!< For the leverage.
 	double leverage_half{1};
 };
@@ -118,7 +121,7 @@ public:
 
 	//! @return null with too few samples.
 	std::shared_ptr<const FittedModel>
-	fit(int target, DeviceMask refs, int hip, double now);
+	fit(int target, DeviceMask refs, bool blind, int hip, double now);
 
 private:
 	ModelConfig config;

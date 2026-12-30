@@ -67,6 +67,9 @@ struct Sensor
 	Mat3 axes{Mat3::Identity()};
 	double acc_unit{1};
 	double gyr_unit{1};
+	//! Never calibrated, and in a room setup that leans over.
+	Vec3 offset{Vec3::Zero()};
+	Vec3 gravity{0, kGravity, 0};
 };
 
 //! What a motion sensor on the device would measure, from finite differences.
@@ -77,12 +80,12 @@ sample(int dev, double t, const Sensor &s)
 	const Rigid a = body(dev, t - h);
 	const Rigid b = body(dev, t);
 	const Rigid c = body(dev, t + h);
-	const Vec3 acc = (a.p - 2 * b.p + c.p) / (h * h) + Vec3(0, kGravity, 0);
+	const Vec3 acc = (a.p - 2 * b.p + c.p) / (h * h) + s.gravity;
 	ImuEvent ev;
 	ev.dev = dev;
 	ev.arrival_ns = int64_t((t + 0.002) * 1e9);
 	ev.sample_time = t - 500; // Its own clock.
-	ev.acc = s.axes * (b.q.conjugate() * acc) * s.acc_unit;
+	ev.acc = s.axes * (b.q.conjugate() * acc + s.offset) * s.acc_unit;
 	ev.gyr = s.axes * (quat_log(a.q.conjugate() * c.q) / (2 * h)) * s.gyr_unit;
 	return ev;
 }
@@ -114,6 +117,8 @@ struct Session
 	double t{1000};
 	//! Changes a pose before the estimator gets to see it.
 	std::function<void(PoseEvent &)> meddle;
+	//! Same for a sample. @return false to lose it.
+	std::function<bool(ImuEvent &)> meddle_imu;
 	std::function<void()> each_tick;
 
 	explicit Session(const Config &config) : est(config, false)
@@ -131,8 +136,9 @@ struct Session
 		for (int i = 0; i < steps; i++) {
 			t += 0.002;
 			for (int d : {HIP, LEFT, RIGHT}) {
-				if (with_imu) {
-					est.on_imu(sample(d, t, sensor));
+				ImuEvent ev = sample(d, t, sensor);
+				if (with_imu && (!meddle_imu || meddle_imu(ev))) {
+					est.on_imu(ev);
 				}
 			}
 			if (i % 2 == 0) {
@@ -242,7 +248,7 @@ TEST_CASE("fbt motion sensor calibration")
 		const ImuEvent ev = sample(LEFT, t, s);
 		cal.add_imu(t + 0.007, ev.acc, ev.gyr); // Stamped late.
 		if (i % 4 == 0) {
-			cal.add_pose(t, body(LEFT, t).q);
+			cal.add_pose(t, body(LEFT, t).q, body(LEFT, t).p);
 		}
 	}
 	REQUIRE(cal.worth_trying());
@@ -268,7 +274,7 @@ TEST_CASE("fbt motion sensor calibration with little motion")
 			const Vec3 gyr = quat_log(stand(t - 1e-3).conjugate() * stand(t + 1e-3)) / 2e-3;
 			cal.add_imu(t, axes * (stand(t).conjugate() * Vec3(0, kGravity, 0)), axes * gyr);
 			if (i % 4 == 0) {
-				cal.add_pose(t, stand(t));
+				cal.add_pose(t, stand(t), Vec3::Zero());
 			}
 		}
 		REQUIRE(cal.worth_trying());
@@ -365,23 +371,181 @@ TEST_CASE("fbt hands back without a jump")
 	CHECK_FALSE(s.est.take_handover(LEFT, h));
 }
 
-TEST_CASE("fbt lets go of a tracker that powers off")
+TEST_CASE("fbt carries on when a tracker only shows up briefly")
 {
 	Session s{Config{}};
 	s.run(60);
 	s.meddle = hide_all;
-	s.run(1);
+	s.run(2);
 	REQUIRE(s.est.estimate(HIP).state == State::ESTIMATING);
-	s.meddle = [](PoseEvent &ev) {
+	s.meddle = nullptr;
+	s.run(0.15); // Long enough to go back to it, too short to settle.
+	CHECK(s.est.estimate(HIP).state == State::READY);
+	s.meddle = hide_all;
+	s.run(0.1);
+	CHECK(s.est.estimate(HIP).state == State::ESTIMATING);
+	s.run(8);
+	for (int d : {HIP, LEFT, RIGHT}) {
+		CAPTURE(d);
+		CHECK(s.est.estimate(d).state == State::ESTIMATING);
+		CHECK(s.error(d) < 0.15);
+	}
+}
+
+TEST_CASE("fbt carries on without a radio link")
+{
+	Session s{Config{}};
+	s.run(60);
+
+	// Covered by the body: nothing arrives at all, then the driver gives it up.
+	bool noticed = false;
+	auto cover = [&](PoseEvent &ev) {
 		if (ev.dev == HIP) {
-			ev.track = Track::OFF;
+			ev = PoseEvent{.arrival_ns = ev.arrival_ns,
+			               .t_ns = ev.t_ns,
+			               .dev = HIP,
+			               .track = noticed ? Track::OFF : Track::INVALID};
 		}
 	};
-	s.run(0.1);
-	CHECK(s.est.estimate(HIP).state == State::LEARNING);
+	s.meddle = cover;
+	s.meddle_imu = [](ImuEvent &ev) { return ev.dev != HIP; };
+	s.run(3);
+	noticed = true;
+
+	double sum = 0;
+	double worst_turn = 0;
+	double freeze = 0;
+	const Vec3 frozen = body(HIP, s.t).p;
+	int n = 0;
+	s.each_tick = [&] {
+		const Estimate &e = s.est.estimate(HIP);
+		sum += s.error(HIP);
+		freeze += (body(HIP, s.t).p - frozen).norm();
+		worst_turn = std::max(worst_turn, e.q.angularDistance(body(HIP, double(e.t_ns) * 1e-9).q));
+		n++;
+	};
+	s.run(10);
+	CHECK(s.est.estimate(HIP).state == State::ESTIMATING);
+	CAPTURE(sum / n, freeze / n);
+	CHECK(sum / n < 0.08);
+	CHECK(sum < 0.2 * freeze);
+	CHECK(worst_turn < 0.45);
+
+	// The link comes back before the base stations see it again.
+	s.meddle_imu = nullptr;
+	noticed = false;
+	s.each_tick = nullptr;
+	s.run(4);
+	CHECK(s.est.estimate(HIP).state == State::ESTIMATING);
+	CHECK(s.error(HIP) < 0.12);
+	s.meddle = nullptr;
+	s.run(1);
+	CHECK(s.est.estimate(HIP).state == State::READY);
+}
+
+TEST_CASE("fbt lets go of trackers that are switched off")
+{
+	Session s{Config{}};
+	s.run(60);
+	auto off = [&](int from) {
+		return [from](PoseEvent &ev) {
+			if (ev.dev >= from) {
+				ev.track = Track::OFF;
+			}
+		};
+	};
 	Handover h;
-	CHECK(s.est.take_handover(HIP, h));
-	CHECK(h.duration_s == 0);
+	SECTION("all of them")
+	{
+		s.meddle = off(HIP);
+		s.run(0.1);
+		for (int d : {HIP, LEFT, RIGHT}) {
+			CHECK(s.est.estimate(d).state == State::LEARNING);
+		}
+	}
+	SECTION("one of them, after a while")
+	{
+		s.meddle = off(RIGHT);
+		s.run(100);
+		CHECK(s.est.estimate(RIGHT).state == State::ESTIMATING);
+		s.run(25);
+		CHECK(s.est.estimate(RIGHT).state == State::LEARNING);
+		CHECK(s.est.take_handover(RIGHT, h));
+		CHECK(h.duration_s == 0);
+		s.meddle = nullptr;
+		s.run(2);
+		CHECK(s.est.estimate(RIGHT).state == State::READY);
+	}
+}
+
+TEST_CASE("fbt copes with a leaning room and uncalibrated sensors")
+{
+	std::array<double, 2> error{};
+	for (const bool tune : {false, true}) {
+		Config config;
+		config.tune = tune;
+		Session s{config};
+		s.sensor.offset = Vec3(0.25, -0.1, 0.2);
+		s.sensor.gravity = kGravity * Vec3(-0.03, 1, -0.037).normalized();
+		s.run(60);
+		if (tune) {
+			CHECK(s.est.room_tilt_deg() == Catch::Approx(2.73).margin(0.4));
+		}
+		s.meddle = hide_all;
+		int n = 0;
+		s.each_tick = [&] {
+			for (int d : {HIP, LEFT, RIGHT}) {
+				error[size_t(tune)] += s.error(d);
+				n++;
+			}
+		};
+		s.run(5);
+		error[size_t(tune)] /= n;
+
+		s.meddle = nullptr;
+		s.est.room_changed();
+		CHECK(s.est.room_tilt_deg() == 0);
+	}
+	CAPTURE(error[0], error[1]);
+	CHECK(error[1] < 0.03);
+	CHECK(error[1] < 0.5 * error[0]);
+}
+
+TEST_CASE("fbt sample clock")
+{
+	SampleClock clock;
+	double t = 100;
+	auto next = [&](double stamp_error, double late) {
+		t += 0.004;
+		return clock.map(t - 60 + stamp_error, t + late);
+	};
+	for (int i = 0; i < 1000; i++) {
+		const auto got = next(0, 0.002 + 0.001 * (i % 5));
+		REQUIRE(got);
+		CHECK(std::abs(*got - t) < 0.0085);
+	}
+	// A gap in the radio link: one stamp ahead by the gap, then as before.
+	t += 0.17;
+	CHECK_FALSE(next(0.17, 0.002));
+	for (int i = 0; i < 100; i++) {
+		const auto got = next(0, 0.002);
+		REQUIRE(got);
+		CHECK(std::abs(*got - t) < 0.0035);
+	}
+	// A clock that starts over is followed.
+	int lost = 0;
+	for (int i = 0; i < 200; i++) {
+		lost += !next(30, 0.002);
+	}
+	CHECK(lost < 60);
+	CHECK(std::abs(*next(30, 0.002) - t) < 0.0035);
+	// So is a wrong start.
+	clock.reset();
+	CHECK(next(0.17, 0.002));
+	for (int i = 0; i < 1500; i++) {
+		next(0, 0.002);
+	}
+	CHECK(std::abs(*next(0, 0.002) - t) < 0.0065);
 }
 
 TEST_CASE("fbt holds still without a headset")

@@ -11,7 +11,10 @@
 
 #include "fbt_types.hpp"
 
+#include <array>
 #include <deque>
+#include <map>
+#include <optional>
 #include <vector>
 
 namespace xrt::auxiliary::fbt {
@@ -38,7 +41,7 @@ public:
 	};
 
 	void
-	add_pose(double t, const Quat &q);
+	add_pose(double t, const Quat &q, const Vec3 &p);
 	void
 	add_imu(double t, const Vec3 &acc, const Vec3 &gyr);
 	//! The device was not tracked for a while.
@@ -56,6 +59,14 @@ public:
 	Result
 	solve(bool snap) const;
 
+	/*!
+	 * Holds a short stretch of samples against the poses of the same time.
+	 *
+	 * @return false if anything is missing in it.
+	 */
+	bool
+	compare(double t0, double t1, const Result &cal, struct SensorWindow &out) const;
+
 	void
 	clear();
 
@@ -64,6 +75,7 @@ private:
 	{
 		double t;
 		Quat q;
+		Vec3 p;
 		bool after_gap;
 	};
 	struct ImuEntry
@@ -78,12 +90,93 @@ private:
 	double turned{0};
 };
 
+//! What the samples and the poses say about the same short stretch of time.
+struct SensorWindow
+{
+	double t{0};
+	Mat3 turn{Mat3::Identity()}; //!< Average rotation, tells which way it was held.
+	//! Average acceleration including gravity, room space, for a sensor with
+	//! this matrix (column by column) and offset.
+	Eigen::Matrix<double, 3, 12> felt{Eigen::Matrix<double, 3, 12>::Zero()};
+	Vec3 moved{Vec3::Zero()}; //!< Acceleration by the poses, gravity not included.
+	//! Normal equations of the rotation rate: samples and a one, against the poses.
+	Eigen::Matrix4d rate_h{Eigen::Matrix4d::Zero()};
+	Eigen::Matrix<double, 4, 3> rate_g{Eigen::Matrix<double, 4, 3>::Zero()};
+};
+
+//! What is left to correct in samples that already have the right axes and units.
+struct SensorTuning
+{
+	Mat3 accel{Mat3::Identity()};
+	Vec3 accel_offset{Vec3::Zero()};
+	Mat3 gyro{Mat3::Identity()};
+};
+
+struct TuningConfig
+{
+	double noise{0.2};  //!< Of one window, m/s^2.
+	double scale{0.03}; //!< How far off sensors are expected to be.
+	double misaligned{0.02};
+	double offset{0.35};     //!< m/s^2
+	double tilt{0.05};       //!< Of the room, radians.
+	double gyro_noise{0.15}; //!< rad/s
+	double gyro_off{0.02};
+	double window_s{0.25};
+	int per_view{8}; //!< Windows kept per way of holding the device.
+};
+
+/*!
+ * Learns what is wrong with every tracker's motion sensor, and which way gravity
+ * really points: room setups are easily tilted by a degree or two, and one degree
+ * already makes a tracker drift 8 cm in the first second and 75 cm in three.
+ *
+ * All trackers share the room, so they work out the tilt together. Trackers often
+ * don't come with a factory calibration, so their offsets are learned as well.
+ */
+class SensorTuner
+{
+public:
+	explicit SensorTuner(const TuningConfig &config) : config(config) {}
+
+	void
+	add(int dev, const SensorWindow &w);
+	void
+	drop_device(int dev);
+	void
+	clear();
+
+	//! Work it out again from everything so far.
+	void
+	solve();
+
+	const SensorTuning &
+	tuning(int dev) const
+	{
+		return tunings[size_t(dev)];
+	}
+	//! Pull of gravity as an accelerometer feels it, room space, m/s^2.
+	Vec3
+	gravity() const;
+	double
+	tilt_deg() const;
+	int
+	count(int dev) const;
+
+private:
+	TuningConfig config;
+	//! Sorted by how the device was held, so that hours of standing still
+	//! don't push out everything else.
+	std::array<std::map<int, std::deque<SensorWindow>>, kMaxDevices> windows;
+	std::array<SensorTuning, kMaxDevices> tunings;
+	Eigen::Vector2d tilt{Eigen::Vector2d::Zero()};
+};
+
 //! Turns the driver's sample clock into ours, robust to late deliveries.
 class SampleClock
 {
 public:
-	//! @return seconds on the arrival clock.
-	double
+	//! @return seconds on the arrival clock, nothing if the stamp is wrong.
+	std::optional<double>
 	map(double sample_time, double arrival_s);
 	void
 	reset()
@@ -96,6 +189,9 @@ private:
 	double offset{0};
 	double last_sample{0};
 	double last_out{0};
+	int odd{0};             //!< Wrong stamps in a row.
+	double latest_least{0}; //!< The least late recently.
+	int latest_count{0};
 };
 
 /*!
@@ -198,6 +294,23 @@ public:
 	void
 	clamp_distance(const Vec3 &from, double max);
 
+	/*!
+	 * Which way gravity really points, as an accelerometer feels it.
+	 *
+	 * @param offset  Above zero: the samples are corrected differently from now
+	 *                on, forget what was learned about their offset and expect
+	 *                one of this size, m/s^2.
+	 */
+	void
+	set_gravity(const Vec3 &g, double offset);
+	/*!
+	 * Straighten the rotation by the samples, after it had to be guessed.
+	 *
+	 * @return false while there are too few of them.
+	 */
+	bool
+	level();
+
 	//! Loosen position and velocity, the last optical poses may be off.
 	void
 	doubt(double sigma_p, double sigma_v);
@@ -251,6 +364,7 @@ private:
 	still(double window, double max_gyro, double max_accel) const;
 
 	InsConfig config;
+	Vec3 gravity{0, kGravity, 0};
 	bool running{false};
 	bool have_bias{false};
 	Mat15 cov{Mat15::Identity()};

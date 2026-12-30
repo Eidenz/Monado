@@ -13,10 +13,12 @@
 #include "fbt_types.hpp"
 
 #include <array>
+#include <compare>
 #include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,9 +29,12 @@ struct Config
 {
 	ModelConfig model;
 	InsConfig ins;
+	TuningConfig tuning;
 
 	bool use_imu{true};
 	bool use_model{true};
+	//! Learn sensor offsets and the tilt of the room.
+	bool tune{true};
 	//! Treat sudden jumps of a tracked pose as if the tracker was hidden.
 	bool guard{false};
 
@@ -60,6 +65,20 @@ struct Config
 	//! Corrections of a hidden tracker are spread over about this long.
 	double smooth_s{0.1};
 
+	//! Without any word on its rotation for this long, the body tells that too.
+	double blind_after_s{0.15};
+	//! Time to get from the last known rotation to the one that suits the body.
+	double blind_ease_s{0.8};
+	/*!
+	 * How long to stand in for a tracker that disconnected. A body part on top
+	 * of a tracker blocks the radio as well, which looks just like switching it
+	 * off. Only as long as another tracker is still on.
+	 */
+	double off_max_s{120};
+
+	double retune_s{5};
+	//! Sensor offset left after the tuning, m/s^2.
+	double tuned_offset{0.08};
 	double refit_s{10};
 	double learn_hz{10};
 	double settle_s{0.4};
@@ -139,6 +158,13 @@ public:
 		return hip_dev;
 	}
 
+	//! How far the room setup leans over, as far as known.
+	double
+	room_tilt_deg() const
+	{
+		return tuner.tilt_deg();
+	}
+
 	struct Info
 	{
 		Kind kind{Kind::NONE};
@@ -155,7 +181,15 @@ public:
 	info(int dev);
 
 private:
-	using ModelKey = std::pair<int, DeviceMask>;
+	struct ModelKey
+	{
+		int target;
+		DeviceMask refs;
+		bool blind; //!< Without the tracker's own rotation.
+
+		auto
+		operator<=>(const ModelKey &) const = default;
+	};
 	using ModelPtr = std::shared_ptr<const FittedModel>;
 
 	struct HipVotes
@@ -173,7 +207,12 @@ private:
 		PoseEvent good;       //!< The newest tracked one.
 		double ok_since{0};   //!< Start of the current tracked stretch, seconds.
 		bool hidden{false};   //!< We are standing in for it.
-		double hidden_since{0};
+		bool capable{false};  //!< Known well enough to stand in for it.
+		double off_since{0};  //!< Disconnected while hidden.
+		double turn_known{0}; //!< Last time anything told its rotation.
+		bool blind{false};    //!< Its rotation comes from the body.
+		double blind_since{0};
+		Quat blind_dq{Quat::Identity()};
 		double unanchored_since{0};
 		Vec3 hold{Vec3::Zero()}; //!< Where it stands while holding.
 		bool resting{false};
@@ -189,6 +228,10 @@ private:
 		ImuCalibration calibration;
 		ImuCalibration::Result imu;
 		double next_calibration{0};
+		SensorTuning tuning; //!< What the filter currently works with.
+		Vec3 gravity{0, kGravity, 0};
+		Vec3 last_acc{0, kGravity, 0};
+		double next_window{0};
 		double last_imu{-1};
 		double imu_rate{0};
 		int imu_count{0};
@@ -226,7 +269,12 @@ private:
 	void
 	show(int dev, double now, bool blend);
 	bool
-	ready(int dev, DeviceMask refs, double now);
+	capable(int dev, DeviceMask refs);
+	//! Any tracker other than this one still connected.
+	bool
+	others_on(int dev) const;
+	void
+	retune();
 	void
 	learn(double now);
 	void
@@ -236,14 +284,20 @@ private:
 	void
 	correct_hidden(int dev, double now);
 	bool
-	predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma, Mat3 *out_turn);
+	predict(int dev,
+	        double now,
+	        bool allow_chain,
+	        Vec3 &out,
+	        double &sigma,
+	        Mat3 *out_turn,
+	        std::optional<Quat> *out_q);
 	//! Where everything tracked was at a given moment, close to now.
 	Snapshot
 	snapshot(double now, double at, int except, bool with_estimated_hip) const;
 	ModelPtr
-	find_model(int target, DeviceMask available, double now);
+	find_model(int target, DeviceMask available, bool blind, double now);
 	void
-	want_model(int target, DeviceMask refs, double now, double max_age);
+	want_model(int target, DeviceMask refs, bool blind, double now, double max_age);
 	void
 	run_fits();
 	void
@@ -252,10 +306,12 @@ private:
 	Config config;
 	std::array<Device, kMaxDevices> devices;
 	SampleStore store;
+	SensorTuner tuner;
 	int hip_dev{0};
 	double next_learn{0};
 	double next_vote{0};
 	double next_refit{0};
+	double next_tune{0};
 
 	std::mutex fit_mutex;
 	std::condition_variable fit_cv;

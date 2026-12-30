@@ -74,6 +74,19 @@ Config::set(const std::string &name, double value)
 	    {"blend_min_s", &blend_min_s},
 	    {"blend_max_s", &blend_max_s},
 	    {"guard_jump_m", &guard_jump_m},
+	    {"accel_bias_walk", &ins.accel_bias_walk},
+	    {"blind_after_s", &blind_after_s},
+	    {"blind_ease_s", &blind_ease_s},
+	    {"off_max_s", &off_max_s},
+	    {"retune_s", &retune_s},
+	    {"tuned_offset", &tuned_offset},
+	    {"tune_noise", &tuning.noise},
+	    {"tune_scale", &tuning.scale},
+	    {"tune_misaligned", &tuning.misaligned},
+	    {"tune_offset", &tuning.offset},
+	    {"tune_tilt", &tuning.tilt},
+	    {"tune_gyro", &tuning.gyro_off},
+	    {"tune_window_s", &tuning.window_s},
 	};
 	if (auto it = reals.find(name); it != reals.end()) {
 		*it->second = value;
@@ -87,6 +100,8 @@ Config::set(const std::string &name, double value)
 		use_imu = value != 0;
 	} else if (name == "model") {
 		use_model = value != 0;
+	} else if (name == "tune") {
+		tune = value != 0;
 	} else if (name == "guard") {
 		guard = value != 0;
 	} else if (name == "chain_hip") {
@@ -115,7 +130,7 @@ Handover::apply(int64_t t_ns, Quat &q, Vec3 &p, Vec3 &v) const
 }
 
 Estimator::Estimator(const Config &config_, bool background_)
-    : config(config_), store(config_.model), background(background_)
+    : config(config_), store(config_.model), tuner(config_.tuning), background(background_)
 {
 	for (Device &d : devices) {
 		d.ins = Ins(config.ins);
@@ -131,7 +146,7 @@ Estimator::Estimator(const Config &config_, bool background_)
 				const FitRequest r = queue.front();
 				queue.erase(queue.begin());
 				lk.unlock();
-				ModelPtr m = store.fit(r.key.first, r.key.second, r.hip, r.now);
+				ModelPtr m = store.fit(r.key.target, r.key.refs, r.key.blind, r.hip, r.now);
 				lk.lock();
 				if (m != nullptr && r.generation == generation) {
 					models[r.key] = m;
@@ -162,7 +177,7 @@ Estimator::run_fits()
 	std::vector<FitRequest> todo;
 	todo.swap(queue);
 	for (const FitRequest &r : todo) {
-		ModelPtr m = store.fit(r.key.first, r.key.second, r.hip, r.now);
+		ModelPtr m = store.fit(r.key.target, r.key.refs, r.key.blind, r.hip, r.now);
 		if (m != nullptr) {
 			models[r.key] = m;
 		}
@@ -195,8 +210,15 @@ Estimator::room_changed()
 		queue.clear();
 	}
 	hip_dev = 0;
+	tuner.clear();
 	for (Device &d : devices) {
 		d.votes = {};
+		d.capable = false;
+		d.off_since = 0;
+		d.tuning = {};
+		d.gravity = Vec3(0, kGravity, 0);
+		d.ins.set_gravity(d.gravity, 0.5);
+		d.calibration.gap();
 		d.floor = 1e9;
 		d.reach = 0;
 		d.have_pose = false;
@@ -221,7 +243,7 @@ Estimator::forget_device(int dev)
 	std::lock_guard lk(fit_mutex);
 	generation++;
 	for (auto it = models.begin(); it != models.end();) {
-		const bool uses = it->first.first == dev || ((it->first.second >> dev) & 1) != 0;
+		const bool uses = it->first.target == dev || ((it->first.refs >> dev) & 1) != 0;
 		it = uses ? models.erase(it) : std::next(it);
 	}
 	requested.clear();
@@ -251,7 +273,11 @@ Estimator::on_imu(const ImuEvent &ev)
 		return;
 	}
 	const double arrival = seconds(ev.arrival_ns);
-	const double t = d.clock.map(ev.sample_time, arrival);
+	const std::optional<double> stamp = d.clock.map(ev.sample_time, arrival);
+	if (!stamp) {
+		return;
+	}
+	const double t = *stamp;
 	d.last_imu = arrival;
 	d.imu_count++;
 	if (arrival - d.imu_count_since > 2) {
@@ -267,8 +293,9 @@ Estimator::on_imu(const ImuEvent &ev)
 	if (!d.imu.valid) {
 		return;
 	}
-	d.ins.imu(t - d.imu.delay_s, d.imu.accel_scale * (d.imu.axes * ev.acc),
-	          d.imu.gyro_scale * (d.imu.axes * ev.gyr), clipped);
+	d.last_acc = d.imu.accel_scale * (d.imu.axes * ev.acc);
+	d.ins.imu(t - d.imu.delay_s, d.tuning.accel * d.last_acc + d.tuning.accel_offset,
+	          d.tuning.gyro * (d.imu.gyro_scale * (d.imu.axes * ev.gyr)), clipped);
 }
 
 void
@@ -295,18 +322,26 @@ Estimator::on_pose(const PoseEvent &ev)
 	}
 
 	if (ev.track == Track::OFF) {
-		if (d.hidden) {
-			show(ev.dev, now, false);
-		}
-		d.ins.stop();
 		d.calibration.gap();
+		if (!d.hidden && others_on(ev.dev)) {
+			hide(ev.dev, now, false);
+		}
+		if (!d.hidden) {
+			d.ins.stop();
+		} else if (d.off_since == 0) {
+			d.off_since = now;
+			d.return_since = 0;
+		}
 		return;
 	}
+	d.off_since = 0;
 
 	if (d.hidden) {
 		if (!imu_live(d, now) && ev.track >= Track::DEGRADED) {
 			// Without our own samples the driver's rotation has to do.
 			d.ins.set_rotation(ev.q, ev.w);
+			d.turn_known = now;
+			d.blind = false;
 		}
 		if (ev.track != Track::OK) {
 			d.return_since = 0;
@@ -336,14 +371,15 @@ Estimator::on_pose(const PoseEvent &ev)
 		return;
 	}
 
-	d.calibration.add_pose(t, ev.q);
+	d.calibration.add_pose(t, ev.q, ev.p);
 	if (!d.ins.started() || t - d.ins.t > 0.25) {
 		d.ins.reset(t, ev.q, ev.p, ev.v);
 		d.last_pose_fix = t;
 		return;
 	}
 	const double jump = d.ins.innovation(t, ev.p);
-	if (config.guard && d.out.state == State::READY && jump > config.guard_jump_m + 4 * d.ins.position_sigma()) {
+	if (config.guard && d.capable && now - d.ok_since > config.settle_s &&
+	    jump > config.guard_jump_m + 4 * d.ins.position_sigma()) {
 		d.guards++;
 		hide(ev.dev, now, true);
 		return;
@@ -378,7 +414,7 @@ Estimator::makes_sense(int dev, const PoseEvent &ev, double now)
 	}
 	Vec3 body;
 	double sigma = 0;
-	if (!predict(dev, now, true, body, sigma, nullptr)) {
+	if (!predict(dev, now, true, body, sigma, nullptr, nullptr)) {
 		// Nobody to ask. Shortly after hiding the estimate can't be that wrong.
 		return off < 0.35;
 	}
@@ -391,15 +427,26 @@ void
 Estimator::hide(int dev, double now, bool by_guard)
 {
 	Device &d = devices[size_t(dev)];
-	if (d.out.state != State::READY || !d.ins.started()) {
+	if (!d.capable || !d.ins.started()) {
 		return;
 	}
 	d.hidden = true;
-	d.hidden_since = now;
+	d.turn_known = now;
+	d.blind = false;
+	d.off_since = 0;
 	d.unanchored_since = 0;
 	d.resting = false;
 	d.planted = false;
 	d.smooth.setZero();
+	if (d.handover.duration_s > 0) {
+		// Gone again before it was fully back, go on from what was shown.
+		Quat q = Quat::Identity();
+		Vec3 v = Vec3::Zero();
+		if (!d.handover.apply(int64_t(now * 1e9), q, d.smooth, v)) {
+			d.smooth.setZero();
+		}
+	}
+	d.handover = {};
 	d.last_tick = now;
 	d.return_since = 0;
 	d.sense_since = 0;
@@ -407,7 +454,9 @@ Estimator::hide(int dev, double now, bool by_guard)
 	d.last_model_fix = now;
 	d.losses++;
 	d.handover_ready = false;
-	d.ins.doubt(0.01, 0.05);
+	// The first poses after a loss are not the best.
+	const bool settled = now - d.ok_since > config.settle_s;
+	d.ins.doubt(settled ? 0.01 : 0.03, settled ? 0.05 : 0.15);
 	d.out.state = State::ESTIMATING;
 }
 
@@ -429,6 +478,8 @@ Estimator::show(int dev, double now, bool blend)
 	}
 	d.handover_ready = true;
 	d.hidden = false;
+	d.blind = false;
+	d.off_since = 0;
 	d.ok_since = now;
 	d.last_pose_fix = seconds(m.t_ns);
 	d.ins.reset(seconds(m.t_ns), m.q, m.p, m.v);
@@ -537,9 +588,9 @@ Estimator::vote_hip(double now)
 }
 
 void
-Estimator::want_model(int target, DeviceMask refs, double now, double max_age)
+Estimator::want_model(int target, DeviceMask refs, bool blind, double now, double max_age)
 {
-	const ModelKey key{target, refs};
+	const ModelKey key{target, refs, blind};
 	std::lock_guard lk(fit_mutex);
 	auto it = requested.find(key);
 	if (it != requested.end() && now - it->second < max_age) {
@@ -553,18 +604,19 @@ Estimator::want_model(int target, DeviceMask refs, double now, double max_age)
 }
 
 Estimator::ModelPtr
-Estimator::find_model(int target, DeviceMask available, double now)
+Estimator::find_model(int target, DeviceMask available, bool blind, double now)
 {
-	want_model(target, available, now, config.refit_s);
+	want_model(target, available, blind, now, config.refit_s);
 	run_fits();
 	std::lock_guard lk(fit_mutex);
-	if (auto it = models.find({target, available}); it != models.end()) {
+	if (auto it = models.find({target, available, blind}); it != models.end()) {
 		return it->second;
 	}
 	// Not there yet: the best of what needs less.
 	ModelPtr best;
 	for (const auto &[key, m] : models) {
-		if (key.first == target && (key.second & ~available) == 0 && (best == nullptr || m->sigma < best->sigma)) {
+		if (key.target == target && key.blind == blind && (key.refs & ~available) == 0 &&
+		    (best == nullptr || m->sigma < best->sigma)) {
 			best = m;
 		}
 	}
@@ -604,7 +656,7 @@ Estimator::learn(double now)
 		ModelPtr m;
 		{
 			std::lock_guard lk(fit_mutex);
-			if (auto it = models.find({i, refs}); it != models.end()) {
+			if (auto it = models.find({i, refs, false}); it != models.end()) {
 				m = it->second;
 			}
 		}
@@ -652,34 +704,67 @@ Estimator::learn(double now)
 			continue;
 		}
 		const DeviceMask refs = s.mask & ~(1u << i) & ~1u;
-		want_model(i, refs, now, config.refit_s);
-		want_model(i, 0, now, config.refit_s * 2);
+		want_model(i, refs, false, now, config.refit_s);
+		want_model(i, 0, false, now, config.refit_s * 2);
 		if (hip_dev != 0 && hip_dev != i && s.has(hip_dev)) {
-			want_model(i, 1u << hip_dev, now, config.refit_s * 2);
+			want_model(i, 1u << hip_dev, false, now, config.refit_s * 2);
 		}
 	}
 	run_fits();
 }
 
 bool
-Estimator::ready(int dev, DeviceMask refs, double now)
+Estimator::capable(int dev, DeviceMask refs)
 {
 	const Device &d = devices[size_t(dev)];
-	if (d.pose.track != Track::OK || now - d.ok_since < config.settle_s || !d.ins.started()) {
+	if (!d.ins.started()) {
 		return false;
 	}
 	if (!config.use_model) {
 		return true;
 	}
 	std::lock_guard lk(fit_mutex);
-	auto it = models.find({dev, refs});
+	auto it = models.find({dev, refs, false});
 	if (it == models.end()) {
-		it = models.find({dev, 0});
+		it = models.find({dev, 0, false});
 	}
 	if (it == models.end() || it->second->sigma > config.max_sigma) {
 		return false;
 	}
 	return !d.error_known || std::sqrt(d.error_var / 3) < 1.5 * config.max_sigma;
+}
+
+bool
+Estimator::others_on(int dev) const
+{
+	for (int i = 1; i < kMaxDevices; i++) {
+		const Device &d = devices[size_t(i)];
+		if (i != dev && d.kind == Kind::TRACKER && d.have_pose && d.pose.track != Track::OFF) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void
+Estimator::retune()
+{
+	tuner.solve();
+	const Vec3 g = tuner.gravity();
+	for (int i = 1; i < kMaxDevices; i++) {
+		Device &d = devices[size_t(i)];
+		// Not in the middle of relying on it.
+		if (d.kind != Kind::TRACKER || d.hidden || tuner.count(i) == 0) {
+			continue;
+		}
+		const SensorTuning &s = tuner.tuning(i);
+		const Vec3 before =
+		    d.tuning.accel * d.last_acc + d.tuning.accel_offset - d.ins.q.conjugate() * d.gravity;
+		const Vec3 after = s.accel * d.last_acc + s.accel_offset - d.ins.q.conjugate() * g;
+		d.tuning = s;
+		d.gravity = g;
+		d.ins.set_gravity(g, (after - before).norm() > 0.02 ? config.tuned_offset : 0);
+	}
 }
 
 /*
@@ -689,7 +774,8 @@ Estimator::ready(int dev, DeviceMask refs, double now)
  */
 
 bool
-Estimator::predict(int dev, double now, bool allow_chain, Vec3 &out, double &sigma, Mat3 *out_turn)
+Estimator::predict(
+    int dev, double now, bool allow_chain, Vec3 &out, double &sigma, Mat3 *out_turn, std::optional<Quat> *out_q)
 {
 	if (!config.use_model) {
 		return false;
@@ -700,12 +786,24 @@ Estimator::predict(int dev, double now, bool allow_chain, Vec3 &out, double &sig
 	if (!s.has(kHmd)) {
 		return false;
 	}
-	const ModelPtr m = find_model(dev, s.mask & ~1u, now);
+	ModelPtr m = out_q != nullptr ? find_model(dev, s.mask & ~1u, true, now) : nullptr;
+	const bool blind = m != nullptr;
+	if (!blind) {
+		m = find_model(dev, s.mask & ~1u, false, now);
+	}
 	if (m == nullptr) {
 		return false;
 	}
-	out = m->predict(s, d.ins.q, &sigma);
-	if (out_turn != nullptr) {
+	if (blind) {
+		Quat q = d.ins.q;
+		out = m->predict(s, q, &sigma, &q);
+		*out_q = q;
+	} else {
+		out = m->predict(s, d.ins.q, &sigma);
+	}
+	if (out_turn != nullptr && blind) {
+		out_turn->setZero();
+	} else if (out_turn != nullptr) {
 		constexpr double h = 0.01;
 		for (int i = 0; i < 3; i++) {
 			const Quat dq = quat_exp(h * Vec3::Unit(i));
@@ -724,6 +822,13 @@ Estimator::tick_hidden(int dev, double now)
 	Device &d = devices[size_t(dev)];
 	if (!imu_live(d, now)) {
 		d.ins.coast(now);
+	} else {
+		if (d.blind && d.ins.level()) {
+			d.blind = false;
+		}
+		if (!d.blind) {
+			d.turn_known = now;
+		}
 	}
 
 	// The filter may correct itself at once, to the eye that is a twitch.
@@ -762,8 +867,23 @@ Estimator::correct_hidden(int dev, double now)
 		Vec3 p;
 		double sigma = 0;
 		Mat3 turn;
-		if (predict(dev, now, true, p, sigma, &turn)) {
+		std::optional<Quat> seen;
+		const bool lost_turn = now - d.turn_known > config.blind_after_s;
+		if (predict(dev, now, true, p, sigma, &turn, lost_turn ? &seen : nullptr)) {
 			d.unanchored_since = 0;
+			if (seen) {
+				if (!d.blind) {
+					d.blind = true;
+					d.blind_since = now;
+					d.blind_dq = (d.ins.q * seen->conjugate()).normalized();
+				}
+				const double u =
+				    std::min((now - d.blind_since) / std::max(config.blind_ease_s, 1e-3), 1.0);
+				const double left = 1 - u * u * (3 - 2 * u);
+				const Quat q = Quat::Identity().slerp(left, d.blind_dq) * *seen;
+				const Vec3 w = quat_log(q * d.ins.q.conjugate()) / std::max(step, 0.02);
+				d.ins.set_rotation(q, w * std::min(1.0, 6.0 / std::max(w.norm(), 1e-6)));
+			}
 			const double corr = imu ? config.model_corr_s : config.model_corr_noimu_s;
 			double r = sigma * std::sqrt(std::max(1.0, corr / std::min(step, 0.1)));
 			bool use = true;
@@ -824,6 +944,11 @@ Estimator::tick(int64_t now_ns)
 		learn(now);
 	}
 
+	if (config.tune && (now >= next_tune || next_tune - now > 2 * config.retune_s)) {
+		next_tune = now + config.retune_s;
+		retune();
+	}
+
 	const Snapshot tracked = snapshot(now, now, -1, false);
 	// The hips first, the feet may lean on them.
 	for (int k = 0; k < kMaxDevices; k++) {
@@ -841,6 +966,12 @@ Estimator::tick(int64_t now_ns)
 					if (!d.imu.valid) {
 						d.ins.stop(); // Starts over with the next pose.
 					}
+					if (r.axes != d.imu.axes || r.accel_scale != d.imu.accel_scale ||
+					    r.gyro_scale != d.imu.gyro_scale) {
+						tuner.drop_device(i);
+						d.tuning = {};
+						d.ins.set_gravity(d.gravity, 0.5);
+					}
 					d.imu = r;
 				} else if (!d.imu.valid) {
 					d.imu.correlation = r.correlation;
@@ -855,11 +986,26 @@ Estimator::tick(int64_t now_ns)
 			// The driver went quiet without a word.
 			hide(i, now, false);
 		}
+		if (!d.hidden && config.tune && d.imu.valid && now >= d.next_window && d.pose.track == Track::OK &&
+		    now - d.ok_since > config.settle_s + config.tuning.window_s) {
+			d.next_window = now + config.tuning.window_s;
+			SensorWindow w;
+			if (d.calibration.compare(now - 0.06 - config.tuning.window_s, now - 0.06, d.imu, w)) {
+				tuner.add(i, w);
+			}
+		}
+		if (d.hidden && d.off_since > 0 && (now - d.off_since > config.off_max_s || !others_on(i))) {
+			// Switched off, then.
+			show(i, now, false);
+			d.ins.stop();
+		}
 		if (d.hidden) {
 			tick_hidden(i, now);
 		} else {
-			const DeviceMask refs = tracked.mask & ~(1u << i) & ~1u;
-			d.out.state = ready(i, refs, now) ? State::READY : State::LEARNING;
+			if (d.pose.track == Track::OK) {
+				d.capable = capable(i, tracked.mask & ~(1u << i) & ~1u);
+			}
+			d.out.state = d.pose.track == Track::OK && d.capable ? State::READY : State::LEARNING;
 			d.out.sigma = 0;
 		}
 		d.out.t_ns = int64_t(d.ins.t * 1e9);
@@ -889,7 +1035,7 @@ Estimator::info(int dev)
 	r.dropped = d.dropped;
 	std::lock_guard lk(fit_mutex);
 	for (const auto &[key, m] : models) {
-		if (key.first == dev && (r.model_sigma == 0 || m->sigma < r.model_sigma)) {
+		if (key.target == dev && !key.blind && (r.model_sigma == 0 || m->sigma < r.model_sigma)) {
 			r.model_sigma = m->sigma;
 		}
 	}

@@ -38,6 +38,8 @@ struct Options
 	double from{0};
 	double to{1e18};
 	bool with_rotation{false};
+	//! Hidden trackers lose their radio link too: no samples, no poses.
+	bool radio{false};
 	bool list{false};
 	//! Instead of hiding, make the pose jump this far while it claims to be tracked.
 	double jump{0};
@@ -163,6 +165,7 @@ do_info(const Options &opt, const Loaded &rec)
 		double next_cal{0};
 		std::vector<double> arrival_lag;
 		size_t offscale{0};
+		size_t misdated{0};
 	};
 	std::map<int, Stat> stats;
 	for (const Item &r : rec.records) {
@@ -175,7 +178,12 @@ do_info(const Options &opt, const Loaded &rec)
 			s.imus++;
 			s.offscale += rec.imus[r.index].off_scale != 0;
 			const double at = double(r.arrival_ns) * 1e-9;
-			const double t = s.clock.map(rec.imus[r.index].sample_time, at);
+			const std::optional<double> stamp = s.clock.map(rec.imus[r.index].sample_time, at);
+			if (!stamp) {
+				s.misdated++;
+				continue;
+			}
+			const double t = *stamp;
 			if (s.imus % 16 == 0) {
 				s.arrival_lag.push_back(at - t);
 			}
@@ -203,7 +211,7 @@ do_info(const Options &opt, const Loaded &rec)
 				}
 				s.last_ok_p = p.p;
 				s.last_ok_speed = p.v.norm();
-				s.cal.add_pose(double(p.t_ns) * 1e-9, p.q);
+				s.cal.add_pose(double(p.t_ns) * 1e-9, p.q, p.p);
 			} else {
 				if (s.track == Track::OK) {
 					s.loss_start = r.arrival_ns;
@@ -236,9 +244,11 @@ do_info(const Options &opt, const Loaded &rec)
 		std::printf("\n    pose time offset median %.1f ms (5%% %.1f, 95%% %.1f)\n", 1e3 * percentile(s.offsets, 0.5),
 		            1e3 * percentile(s.offsets, 0.05), 1e3 * percentile(s.offsets, 0.95));
 		if (s.imus > 0) {
-			std::printf("    motion samples %.0f/s, lateness median %.1f ms, 95%% %.1f ms, off scale %zu\n",
-			            double(s.imus) / total, 1e3 * percentile(s.arrival_lag, 0.5),
-			            1e3 * percentile(s.arrival_lag, 0.95), s.offscale);
+			std::printf(
+			    "    motion samples %.0f/s, lateness median %.1f ms, 95%% %.1f ms, off scale %zu, wrong "
+			    "stamps %zu\n",
+			    double(s.imus) / total, 1e3 * percentile(s.arrival_lag, 0.5),
+			    1e3 * percentile(s.arrival_lag, 0.95), s.offscale, s.misdated);
 			for (size_t i = 0; i < s.cals.size(); i += std::max<size_t>(1, s.cals.size() / 4)) {
 				const auto &c = s.cals[i];
 				std::printf("    calibration: correlation %.4f, delay %+.1f ms, gyro x%.4f, accel x%.4f, "
@@ -471,6 +481,9 @@ run_pass(const Options &opt, const Loaded &rec, const std::map<int, std::string>
 		}
 
 		if (r.type == RecordType::IMU) {
+			if (opt.radio && hidden && open.count(r.dev) != 0) {
+				continue;
+			}
 			est.on_imu(rec.imus[r.index]);
 		} else if (r.type == RecordType::ROOM) {
 			est.room_changed();
@@ -501,6 +514,12 @@ run_pass(const Options &opt, const Loaded &rec, const std::map<int, std::string>
 				}
 				p.p = it->second.hold;
 				p.v.setZero();
+				if (opt.radio) {
+					if (s - index * period < 3) {
+						continue; // It takes the driver a while to notice.
+					}
+					p.track = Track::OFF;
+				}
 				if (opt.jump > 0) {
 					// A reflection: a wrong place that moves along, a bit unsteady.
 					p = r_pose;
@@ -711,7 +730,7 @@ do_run(const Options &opt, const Loaded &rec)
 	if (csv != nullptr) {
 		std::fclose(csv);
 	}
-	std::printf("\nHip tracker: device %d\n", est.hip());
+	std::printf("\nHip tracker: device %d, room tilted by %.1f deg\n", est.hip(), est.room_tilt_deg());
 	for (const auto &[dev, d] : rec.devices) {
 		const Estimator::Info i = est.info(dev);
 		if (i.kind != Kind::TRACKER) {
@@ -731,7 +750,7 @@ usage()
 	std::fprintf(stderr,
 	             "monado-fbt-replay info <recording> [--list]\n"
 	             "monado-fbt-replay eval <recording>... [--drop hip,foot,feet,all] [--len 3,10,30]\n"
-	             "                  [--phases 4] [--warmup 60] [--rotation] [--list] [--set name=value]\n"
+	             "                  [--phases 4] [--warmup 60] [--rotation] [--radio] [--list] [--set name=value]\n"
 	             "monado-fbt-replay run <recording> [--csv out.csv] [--from s] [--to s] [--set name=value]\n");
 	return 1;
 }
@@ -790,6 +809,8 @@ main(int argc, char **argv)
 			opt.threads = unsigned(std::max(1, std::atoi(value().c_str())));
 		} else if (a == "--rotation") {
 			opt.with_rotation = true;
+		} else if (a == "--radio") {
+			opt.radio = true;
 		} else if (a == "--list") {
 			opt.list = true;
 		} else if (a == "--set") {
