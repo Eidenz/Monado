@@ -129,6 +129,8 @@ add_library(
 	u_trace_marker.h
 	u_tracked_imu_3dof.c
 	u_tracked_imu_3dof.h
+	u_room_level.c
+	u_room_level.h
 	u_tracker_estimation.c
 	u_tracker_estimation.h
 	u_tracking_origin.c

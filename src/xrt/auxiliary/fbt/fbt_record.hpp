@@ -32,6 +32,7 @@ enum class RecordType : uint16_t
 	ROOM = 4,     //!< The room setup changed, positions before and after don't compare.
 	ESTIMATE = 5, //!< What the live estimation answered.
 	MARK = 6,     //!< Free text.
+	BASE = 7,     //!< From where the driver tracks a device to its world, whenever it changes.
 };
 
 #pragma pack(push, 1)
@@ -87,6 +88,12 @@ struct RecordEstimate
 	float v[3];
 	int64_t t_ns;
 };
+
+struct RecordBase
+{
+	double q[4];
+	double p[3];
+};
 #pragma pack(pop)
 
 /*!
@@ -133,6 +140,8 @@ public:
 	add_estimate(int64_t arrival_ns, int dev, const Estimate &est);
 	void
 	add_mark(int64_t arrival_ns, const std::string &text);
+	void
+	add_base(int64_t arrival_ns, int dev, const Quat &q, const Vec3 &p);
 
 private:
 	void
@@ -165,6 +174,7 @@ struct Record
 	PoseEvent pose;
 	ImuEvent imu;
 	Estimate estimate;
+	RecordBase base;
 	std::string text;
 };
 

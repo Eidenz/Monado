@@ -8,6 +8,7 @@
 
 #include "fbt_ins.hpp"
 
+#include <Eigen/Eigenvalues>
 #include <Eigen/LU>
 #include <Eigen/SVD>
 
@@ -95,7 +96,7 @@ ImuCalibration::clear()
 }
 
 ImuCalibration::Result
-ImuCalibration::solve(bool snap) const
+ImuCalibration::solve(bool snap, double max_tilt) const
 {
 	Result res;
 	if (poses.size() < 50 || imus.size() < 100) {
@@ -277,7 +278,7 @@ ImuCalibration::solve(bool snap) const
 			}
 		}
 	}
-	res.valid = res.correlation > 0.93 && res.tilt_deg < 6 && (res.usual || turned_a_lot() || !snap);
+	res.valid = res.correlation > 0.93 && res.tilt_deg < max_tilt && (res.usual || turned_a_lot() || !snap);
 	return res;
 }
 
@@ -434,6 +435,7 @@ SensorTuner::clear()
 		drop_device(i);
 	}
 	tilt.setZero();
+	tilt_sigma = 1;
 }
 
 int
@@ -456,6 +458,55 @@ double
 SensorTuner::tilt_deg() const
 {
 	return std::atan(tilt.norm()) * 180 / M_PI;
+}
+
+double
+SensorTuner::tilt_sigma_deg() const
+{
+	return tilt_sigma * 180 / M_PI;
+}
+
+void
+SensorTuner::expire(double before)
+{
+	for (auto &views : windows) {
+		for (auto it = views.begin(); it != views.end();) {
+			std::deque<SensorWindow> &list = it->second;
+			while (!list.empty() && list.front().t < before) {
+				list.pop_front();
+			}
+			it = list.empty() ? views.erase(it) : std::next(it);
+		}
+	}
+}
+
+int
+SensorTuner::recent_up(double since, Vec3 &out) const
+{
+	std::vector<Vec3> ups;
+	for (size_t d = 0; d < windows.size(); d++) {
+		const SensorTuning &s = tunings[d];
+		Eigen::Matrix<double, 12, 1> x;
+		x << s.accel.col(0), s.accel.col(1), s.accel.col(2), s.accel_offset;
+		for (const auto &[view, list] : windows[d]) {
+			for (auto it = list.rbegin(); it != list.rend() && it->t >= since; ++it) {
+				ups.push_back(it->felt * x - it->moved);
+			}
+		}
+	}
+	out = Vec3::UnitY();
+	if (ups.empty()) {
+		return 0;
+	}
+	// The middle one, a few are always way off.
+	for (int c = 0; c < 3; c++) {
+		std::vector<double> v(ups.size());
+		std::transform(ups.begin(), ups.end(), v.begin(), [c](const Vec3 &u) { return u[c]; });
+		std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end());
+		out[c] = v[v.size() / 2];
+	}
+	out.normalize();
+	return int(ups.size());
 }
 
 void
@@ -529,6 +580,8 @@ SensorTuner::solve()
 			return;
 		}
 		tilt = ht.ldlt().solve(gt);
+		const double least = Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d>(ht).eigenvalues()[0];
+		tilt_sigma = least > 1e-6 ? 1 / std::sqrt(least) : 1;
 		for (int d = 0; d < kMaxDevices; d++) {
 			if (!windows[size_t(d)].empty()) {
 				x[size_t(d)] = lh[size_t(d)].solve(rhs[size_t(d)] - cross[size_t(d)] * tilt);

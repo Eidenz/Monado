@@ -12,6 +12,8 @@ add_library(
 	fbt_estimator.hpp
 	fbt_ins.cpp
 	fbt_ins.hpp
+	fbt_level.cpp
+	fbt_level.hpp
 	fbt_model.cpp
 	fbt_model.hpp
 	fbt_record.cpp

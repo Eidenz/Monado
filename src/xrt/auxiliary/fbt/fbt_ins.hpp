@@ -56,8 +56,9 @@ public:
 	turned_a_lot() const;
 
 	//! @param snap  Round to plain axes and units when close, for live use.
+	//! @param max_tilt  A room that leans further than this, in degrees, is taken for wrong axes.
 	Result
-	solve(bool snap) const;
+	solve(bool snap, double max_tilt = 6) const;
 
 	/*!
 	 * Holds a short stretch of samples against the poses of the same time.
@@ -161,6 +162,20 @@ public:
 	tilt_deg() const;
 	int
 	count(int dev) const;
+	//! How well the tilt is known.
+	double
+	tilt_sigma_deg() const;
+	//! Forget everything from before that time.
+	void
+	expire(double before);
+	/*!
+	 * Which way is up by what was added since then, with the sensors as they were
+	 * worked out from everything.
+	 *
+	 * @return the number of windows it is based on.
+	 */
+	int
+	recent_up(double since, Vec3 &out) const;
 
 private:
 	TuningConfig config;
@@ -169,6 +184,7 @@ private:
 	std::array<std::map<int, std::deque<SensorWindow>>, kMaxDevices> windows;
 	std::array<SensorTuning, kMaxDevices> tunings;
 	Eigen::Vector2d tilt{Eigen::Vector2d::Zero()};
+	double tilt_sigma{1}; //!< Radians.
 };
 
 //! Turns the driver's sample clock into ours, robust to late deliveries.

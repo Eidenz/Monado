@@ -8,6 +8,7 @@
 #include "catch_amalgamated.hpp"
 
 #include "fbt/fbt_estimator.hpp"
+#include "fbt/fbt_level.hpp"
 #include "fbt/fbt_record.hpp"
 
 #include <cstdio>
@@ -629,4 +630,407 @@ TEST_CASE("fbt no false alarms")
 		CHECK(s.est.info(d).losses == 0);
 		CHECK(s.est.info(d).dropped == 0);
 	}
+}
+
+/*
+ *
+ * Room level
+ *
+ */
+
+namespace {
+
+//! The headset and both feet, seen in a driver world that leans.
+struct LevelSession
+{
+	LevelSensor sensor{LevelConfig{}};
+	double t{1000};
+	//! From the level world to the driver's.
+	std::function<Quat(int, double)> lean;
+	std::array<Sensor, kMaxDevices> sensors{};
+
+	LevelSession()
+	{
+		sensor.set_device(kHmd, Kind::HMD);
+		sensor.set_device(LEFT, Kind::CONTROLLER);
+		sensor.set_device(RIGHT, Kind::TRACKER);
+		sensors[kHmd].offset = Vec3(0.02, -0.2, 0.18);
+		sensors[kHmd].axes << 0, 0, 1, 1, 0, 0, 0, 1, 0;
+		sensors[LEFT].offset = Vec3(-0.13, -0.16, 0.02);
+		sensors[RIGHT].offset = Vec3(0.1, 0.25, -0.2);
+	}
+
+	void
+	run(double seconds)
+	{
+		for (int i = 0; i < int(seconds * 500); i++) {
+			t += 0.002;
+			for (int d : {kHmd, LEFT, RIGHT}) {
+				sensor.on_imu(sample(d, t, sensors[size_t(d)]));
+				if (i % 2 == 0) {
+					PoseEvent ev = pose(d, t, Track::OK);
+					const Quat q = lean(d, t);
+					ev.q = q * ev.q;
+					ev.p = q * ev.p;
+					ev.v = q * ev.v;
+					ev.w = q * ev.w;
+					sensor.on_pose(ev);
+				}
+			}
+			sensor.tick(int64_t(t * 1e9));
+		}
+	}
+};
+
+double
+degrees_between(const Vec3 &a, const Vec3 &b)
+{
+	return std::atan2(a.cross(b).norm(), a.dot(b)) * 180 / M_PI;
+}
+
+//! A room with two stations, and a driver that levels it by a guess.
+struct Driver
+{
+	//! Truth: the level world around the reference station.
+	Quat reference_hangs{turn(0.6, Vec3(1, 0.3, 0))};
+	Rigid other{turn(2.0, Vec3(0.3, 1, 0.1)), Vec3(3.4, 0.1, -2.7)};
+	Quat guess{Quat::Identity()}; //!< From the level world to the driver's.
+
+	//! The station a device is tracked by, in the driver's world.
+	Rigid
+	base(bool by_other) const
+	{
+		return by_other ? Rigid{guess * other.q, guess * other.p}
+		                : Rigid{guess * reference_hangs, Vec3::Zero()};
+	}
+	//! What ends up in the room, for something at this place in the level world.
+	Vec3
+	shown(RoomFrame &frame, int dev, const Vec3 &at, double now) const
+	{
+		const Rigid b = base(dev != kHmd);
+		const RoomFrame::Frames f = frame.follow(dev, b.q, b.p, now);
+		return f.q * (guess * at) + f.p;
+	}
+};
+
+const Quat ROOM_Q = turn(0.89, Vec3::UnitY());
+const Vec3 ROOM_P(0.7, 2.3, 0.75);
+const Vec3 SPOTS[] = {Vec3(1, -2.3, 0.5), Vec3(3, -1.0, -2), Vec3(-0.5, -0.4, 1.4)};
+
+LevelSensor::Up
+measured(const Driver &d)
+{
+	return {ROOM_Q * (d.guess * Vec3::UnitY()), 0.12};
+}
+
+//! Everything that belongs to one evening.
+void
+evening(RoomFrame &frame, Driver &driver, double &now, double seconds, bool know)
+{
+	// What is measured is in the steady space, which the level at the start defines.
+	const LevelSensor::Up up = measured(driver);
+	for (int i = 0; i < int(seconds * 50); i++) {
+		now += 0.02;
+		driver.shown(frame, kHmd, SPOTS[0], now);
+		driver.shown(frame, LEFT, SPOTS[1], now);
+		frame.advance(now, know ? std::optional(up) : std::nullopt, std::nullopt);
+	}
+}
+
+} // namespace
+
+TEST_CASE("fbt finds out which way is up")
+{
+	LevelSession s;
+	const Quat lean = turn(2.8 * M_PI / 180, Vec3(1, 0, -0.7));
+	s.lean = [&](int, double) { return lean; };
+	s.run(15);
+	REQUIRE(s.sensor.up().has_value());
+	CHECK(degrees_between(s.sensor.up()->dir, lean * Vec3::UnitY()) < 0.5);
+	s.run(60);
+	CHECK(s.sensor.sources() == 3);
+	REQUIRE(s.sensor.up().has_value());
+	CHECK(degrees_between(s.sensor.up()->dir, lean * Vec3::UnitY()) < 0.2);
+	REQUIRE(s.sensor.up_here().has_value());
+	CHECK(degrees_between(s.sensor.up_here()->dir, lean * Vec3::UnitY()) < 0.3);
+
+	// The stations disagree, and the other one has it now.
+	const Quat there = turn(3.0 * M_PI / 180, Vec3(0, 0, 1)) * lean;
+	s.lean = [&](int, double) { return there; };
+	s.run(60);
+	REQUIRE(s.sensor.up_here().has_value());
+	CHECK(degrees_between(s.sensor.up_here()->dir, there * Vec3::UnitY()) < 0.6);
+
+	s.sensor.clear();
+	CHECK_FALSE(s.sensor.up().has_value());
+	CHECK(s.sensor.sources() == 0);
+}
+
+TEST_CASE("fbt doesn't guess the level without motion")
+{
+	// A headset on a desk can't tell a leaning room from a sensor that is off.
+	LevelSession s;
+	s.lean = [](int, double) { return Quat::Identity(); };
+	for (int i = 0; i < 20 * 500; i++) {
+		s.t += 0.002;
+		ImuEvent imu = sample(kHmd, 1000, s.sensors[kHmd]);
+		imu.arrival_ns = int64_t((s.t + 0.002) * 1e9);
+		imu.sample_time = s.t - 500;
+		s.sensor.on_imu(imu);
+		PoseEvent ev = pose(kHmd, 1000, Track::OK);
+		ev.t_ns = int64_t(s.t * 1e9);
+		ev.arrival_ns = ev.t_ns + 4000000;
+		s.sensor.on_pose(ev);
+		s.sensor.tick(int64_t(s.t * 1e9));
+	}
+	CHECK_FALSE(s.sensor.up().has_value());
+}
+
+TEST_CASE("fbt room frame off")
+{
+	// Exactly what it was before.
+	Driver driver;
+	driver.guess = turn(0.05, Vec3(1, 0, 1));
+	RoomFrame frame;
+	frame.set_room("1", ROOM_Q, ROOM_P, false);
+	double now = 100;
+	evening(frame, driver, now, 100, true);
+	driver.guess = turn(0.02, Vec3(1, 0, 0));
+	for (const Vec3 &at : SPOTS) {
+		CHECK((driver.shown(frame, kHmd, at, now) - (ROOM_Q * (driver.guess * at) + ROOM_P)).norm() < 1e-9);
+	}
+	CHECK(frame.lean_deg() == 0);
+	CHECK_FALSE(frame.level());
+	CHECK_FALSE(frame.saved().centre.has_value());
+}
+
+TEST_CASE("fbt room is the same every evening")
+{
+	double now = 100;
+	SavedLevel saved;
+	Vec3 first[3];
+	{
+		Driver driver;
+		driver.guess = turn(0.05, Vec3(1, 0, 0.4));
+		RoomFrame frame;
+		frame.set_room("1", ROOM_Q, ROOM_P, false);
+		// The middle of the room, by a room setup made in this very world.
+		const Vec3 middle = driver.guess.conjugate() * -(ROOM_Q.conjugate() * ROOM_P);
+		CHECK(driver.shown(frame, kHmd, middle, now).norm() < 1e-9);
+		frame.set_enabled(true);
+
+		double worst = 0;
+		Vec3 last = driver.shown(frame, kHmd, SPOTS[0], now);
+		const LevelSensor::Up up = measured(driver);
+		for (int i = 0; i < 100 * 50; i++) {
+			now += 0.02;
+			const Vec3 at = driver.shown(frame, kHmd, SPOTS[0], now);
+			driver.shown(frame, LEFT, SPOTS[1], now);
+			driver.shown(frame, RIGHT, SPOTS[2], now);
+			worst = std::max(worst, (at - last).norm());
+			last = at;
+			frame.advance(now, up, std::nullopt);
+		}
+		CHECK(worst < 0.001); // Nobody sees it move from one frame to the next.
+		CHECK(frame.level());
+		CHECK(std::abs(frame.lean_deg() - 0.05 * 180 / M_PI) < 0.03);
+		// Levelled around the middle, which stays where it was.
+		CHECK(driver.shown(frame, kHmd, middle, now).norm() < 0.001);
+		for (int i = 0; i < 3; i++) {
+			first[i] = driver.shown(frame, kHmd, SPOTS[i], now);
+		}
+		// Level means same height there, same height here.
+		CHECK(std::abs((first[1] - first[0]).y() - 1.3) < 0.002);
+		REQUIRE(frame.take_changed());
+		CHECK_FALSE(frame.take_changed());
+		saved = frame.saved();
+		CHECK(saved.enabled);
+		CHECK(saved.stations.size() == 2);
+	}
+
+	// Another evening, another guess.
+	const bool remembers = GENERATE(true, false);
+	const bool learns = GENERATE(true, false);
+	CAPTURE(remembers, learns);
+	if (!remembers) {
+		saved.stations.clear();
+	}
+	Driver driver;
+	driver.guess = turn(-0.04, Vec3(0.2, 0, 1));
+	RoomFrame frame;
+	frame.load(saved);
+	frame.set_room("1", ROOM_Q, ROOM_P, false);
+	frame.set_enabled(saved.enabled);
+	const Vec3 at_once = driver.shown(frame, kHmd, SPOTS[0], now);
+	if (remembers) {
+		CHECK((at_once - first[0]).norm() < 0.003);
+		CHECK(frame.level());
+	} else {
+		CHECK_FALSE(frame.level());
+	}
+	if (remembers || learns) {
+		evening(frame, driver, now, 60, learns);
+		if (remembers && learns) {
+			for (const StationUp &s : frame.saved().stations) {
+				CHECK(s.sessions == 2);
+			}
+		}
+		for (int i = 0; i < 3; i++) {
+			CHECK((driver.shown(frame, kHmd, SPOTS[i], now) - first[i]).norm() < 0.005);
+			CHECK((driver.shown(frame, LEFT, SPOTS[i], now) - first[i]).norm() < 0.005);
+		}
+	}
+}
+
+TEST_CASE("fbt a level room isn't moved on a hunch")
+{
+	Driver driver;
+	RoomFrame frame;
+	frame.set_room("1", ROOM_Q, ROOM_P, false);
+	frame.set_enabled(true);
+	double now = 100;
+	evening(frame, driver, now, 60, true);
+	REQUIRE(frame.level());
+	LevelSensor::Up rough = measured(driver);
+	rough.dir = turn(0.007, Vec3(0, 0, 1)) * rough.dir;
+	rough.sigma_deg = 0.45;
+	for (int i = 0; i < 20 * 50; i++) {
+		frame.advance(now += 0.02, rough, std::nullopt);
+	}
+	CHECK(frame.lean_deg() < 0.01);
+	rough.sigma_deg = 0.12;
+	for (int i = 0; i < 20 * 50; i++) {
+		frame.advance(now += 0.02, rough, std::nullopt);
+	}
+	CHECK(frame.lean_deg() > 0.35);
+}
+
+TEST_CASE("fbt nobody notices when the driver changes its mind")
+{
+	Driver driver;
+	driver.guess = turn(0.05, Vec3(1, 0, 0.4));
+	RoomFrame frame;
+	frame.set_room("1", ROOM_Q, ROOM_P, false);
+	frame.set_enabled(true);
+	double now = 100;
+	evening(frame, driver, now, 60, true);
+	const Vec3 a = driver.shown(frame, kHmd, SPOTS[0], now);
+	const Vec3 b = driver.shown(frame, LEFT, SPOTS[1], now);
+	const Vec3 c = driver.shown(frame, RIGHT, SPOTS[2], now);
+
+	const LevelSensor::Up before = measured(driver);
+	driver.guess = turn(-0.01, Vec3(0, 0, 1));
+	// In any order.
+	CHECK((driver.shown(frame, LEFT, SPOTS[1], now + 0.001) - b).norm() < 1e-6);
+	CHECK((driver.shown(frame, kHmd, SPOTS[0], now + 0.002) - a).norm() < 1e-6);
+	CHECK((driver.shown(frame, RIGHT, SPOTS[2], now + 0.003) - c).norm() < 1e-6);
+	CHECK(frame.relevels() == 1);
+	for (int i = 0; i < 300; i++) {
+		now += 0.02;
+		frame.advance(now, before, std::nullopt);
+		CHECK((driver.shown(frame, LEFT, SPOTS[1], now) - b).norm() < 1e-6);
+		CHECK((driver.shown(frame, kHmd, SPOTS[0], now) - a).norm() < 1e-6);
+	}
+	// A device that comes on later gets it right, too.
+	CHECK((driver.shown(frame, HIP, SPOTS[2], now) - c).norm() < 1e-6);
+
+	// A station that turns out to hang a little different is something else.
+	driver.other.q = turn(0.02, Vec3(1, 1, 0)) * driver.other.q;
+	driver.other.p += Vec3(0.01, 0, 0);
+	driver.shown(frame, LEFT, SPOTS[1], now + 0.02);
+	CHECK(frame.relevels() == 1);
+	CHECK((driver.shown(frame, LEFT, SPOTS[1], now + 0.04) - b).norm() < 1e-6);
+}
+
+TEST_CASE("fbt room setup in a level room")
+{
+	Driver driver;
+	driver.guess = turn(0.05, Vec3(1, 0, 0.4));
+	RoomFrame frame;
+	frame.set_room("1", ROOM_Q, ROOM_P, false);
+	frame.set_enabled(true);
+	double now = 100;
+	evening(frame, driver, now, 60, true);
+
+	// What Monadeck does: take the shown pose, undo the room setup, and put that
+	// spot in the middle.
+	const Vec3 spot(1.4, -2.27, 0.9);
+	const Vec3 raw = ROOM_Q.conjugate() * (driver.shown(frame, kHmd, spot, now) - ROOM_P);
+	const Quat q = turn(-0.3, Vec3::UnitY());
+	frame.set_room("1", q, q * -raw, true);
+	CHECK(driver.shown(frame, kHmd, spot, now).norm() < 1e-6);
+	const Vec3 other = driver.shown(frame, kHmd, spot + Vec3(0, 1.5, 0), now);
+	CHECK((other - Vec3(0, 1.5, 0)).norm() < 0.002);
+	REQUIRE(frame.take_changed());
+
+	// And it is still there the next evening.
+	RoomFrame next;
+	next.load(frame.saved());
+	next.set_room("1", q, q * -raw, false);
+	next.set_enabled(true);
+	driver.guess = turn(0.03, Vec3(-1, 0, 0.1));
+	CHECK(driver.shown(next, kHmd, spot, now + 100).norm() < 0.003);
+
+	// One that was made elsewhere in the meantime counts as it is.
+	RoomFrame changed;
+	changed.load(frame.saved());
+	changed.set_room("1", ROOM_Q, ROOM_P, false);
+	changed.set_enabled(true);
+	const Vec3 middle = driver.guess.conjugate() * -(ROOM_Q.conjugate() * ROOM_P);
+	CHECK(driver.shown(changed, kHmd, middle, now + 100).norm() < 1e-6);
+	CHECK_FALSE(changed.saved().centre.has_value());
+}
+
+TEST_CASE("fbt estimates end up in the same room")
+{
+	Driver driver;
+	driver.guess = turn(0.05, Vec3(1, 0, 0.4));
+	RoomFrame frame;
+	frame.set_room("1", ROOM_Q, ROOM_P, false);
+	frame.set_enabled(GENERATE(true, false));
+	double now = 100;
+	evening(frame, driver, now, 60, true);
+	driver.guess = turn(0.08, Vec3(0, 0, 1));
+	const Rigid b = driver.base(false);
+	const RoomFrame::Frames f = frame.follow(kHmd, b.q, b.p, now);
+	Quat q = f.steady_q;
+	Vec3 p = f.steady_q * SPOTS[1] + f.steady_p;
+	frame.steady_to_shown(q, p);
+	CHECK((p - (f.q * SPOTS[1] + f.p)).norm() < 1e-9);
+	CHECK(q.angularDistance(f.q) < 1e-7);
+}
+
+TEST_CASE("fbt levels where the user is")
+{
+	Driver driver;
+	driver.guess = turn(0.05, Vec3(1, 0, 0.4));
+	RoomFrame frame;
+	frame.set_room("1", ROOM_Q, ROOM_P, false);
+	frame.set_enabled(true);
+	double now = 100;
+	evening(frame, driver, now, 60, true);
+	const Vec3 middle = driver.guess.conjugate() * -(ROOM_Q.conjugate() * ROOM_P);
+
+	const LevelSensor::Up all = measured(driver);
+	LevelSensor::Up here = all;
+	here.dir = turn(0.04, Vec3(0, 0, 1)) * here.dir;
+	for (int i = 0; i < 10 * 50; i++) {
+		frame.advance(now += 0.02, all, here);
+	}
+	CHECK(std::abs(frame.lean_deg() - 0.05 * 180 / M_PI) < 0.05); // Give it some time.
+	for (int i = 0; i < 90 * 50; i++) {
+		frame.advance(now += 0.02, all, here);
+	}
+	const Quat back = ROOM_Q.conjugate();
+	CHECK(std::abs(frame.lean_deg() - degrees_between(back * here.dir, Vec3::UnitY())) < 0.05);
+	CHECK(driver.shown(frame, kHmd, middle, now).norm() < 0.001);
+	// Falls asleep there.
+	for (int i = 0; i < 90 * 50; i++) {
+		frame.advance(now += 0.02, all, std::nullopt);
+	}
+	CHECK(std::abs(frame.lean_deg() - degrees_between(back * here.dir, Vec3::UnitY())) < 0.05);
+	for (int i = 0; i < 90 * 50; i++) {
+		frame.advance(now += 0.02, all, all);
+	}
+	CHECK(std::abs(frame.lean_deg() - 0.05 * 180 / M_PI) < 0.3);
 }

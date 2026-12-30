@@ -12,6 +12,9 @@
  *
  * FAKE_LIGHTHOUSE_HIDE="4:70-80,5:75-90" hides devices for some seconds, the
  * way the real one does it: out of range at first, then no valid pose.
+ * FAKE_LIGHTHOUSE_LEAN="2,-1.5" leans the world by that many degrees along x and
+ * z, "2,-1.5;60:0,0" changes that after a minute. The headset is then tracked by
+ * the reference station and everything else by another one.
  * FAKE_LIGHTHOUSE_SPEED=4 plays faster (sample times keep their real spacing).
  */
 
@@ -180,6 +183,14 @@ struct Hide
 	double to;
 };
 
+//! From some time on, how far the world leans.
+struct Lean
+{
+	double from;
+	double x;
+	double z;
+};
+
 class FakeProvider : public vr::IServerTrackedDeviceProvider
 {
 public:
@@ -225,6 +236,21 @@ public:
 		}
 		if (const char *s = std::getenv("FAKE_LIGHTHOUSE_SPEED")) {
 			speed = std::max(0.1, std::atof(s));
+		}
+		if (const char *l = std::getenv("FAKE_LIGHTHOUSE_LEAN")) {
+			std::string all = l;
+			for (size_t at = 0; at <= all.size();) {
+				const size_t end = std::min(all.find(';', at), all.size());
+				const std::string one = all.substr(at, end - at);
+				Lean lean = {};
+				if (std::sscanf(one.c_str(), "%lf:%lf,%lf", &lean.from, &lean.x, &lean.z) == 3) {
+					leans.push_back(lean);
+				} else if (std::sscanf(one.c_str(), "%lf,%lf", &lean.x, &lean.z) == 2) {
+					lean.from = 0;
+					leans.push_back(lean);
+				}
+				at = end + 1;
+			}
 		}
 		for (auto &[dev, d] : devices) {
 			if (d->kind == Kind::HMD) {
@@ -345,10 +371,44 @@ private:
 			p.qDriverFromHeadRotation = d.local_q;
 			std::copy(d.local_p, d.local_p + 3, p.vecDriverFromHeadTranslation);
 			p.qRotation = {s.q.w(), s.q.x(), s.q.y(), s.q.z()};
-			const Vec3 w = s.q.conjugate() * s.w; // The driver reports it in the device's own axes.
 			for (int i = 0; i < 3; i++) {
 				p.vecPosition[i] = s.p[i];
 				p.vecVelocity[i] = s.v[i];
+			}
+			if (!leans.empty()) {
+				Lean lean = {};
+				for (const Lean &l : leans) {
+					lean = t >= l.from ? l : lean;
+				}
+				if (lean.x != logged.x || lean.z != logged.z) {
+					logged = lean;
+					char text[100];
+					std::snprintf(text, sizeof(text),
+					              "lighthouse: Setting universe tilt: %.2f %.2f\n", lean.x, lean.z);
+					vr::VRDriverLog()->Log(text);
+				}
+				const double deg = M_PI / 180;
+				const Quat guess = Quat::FromTwoVectors(
+				    Vec3::UnitY(),
+				    Vec3(std::tan(lean.x * deg), 1, std::tan(lean.z * deg)).normalized());
+				const bool other = d.kind != Kind::HMD;
+				const Quat hangs = quat_exp(other ? Vec3(0.5, 1.2, 0.1) : Vec3(0.6, 0.1, 0));
+				const Vec3 at = other ? Vec3(3.4, 0.1, -2.7) : Vec3::Zero();
+				const Quat world = guess * hangs;
+				const Vec3 world_p = guess * at;
+				const Quat raw = hangs.conjugate() * s.q;
+				const Vec3 raw_p = hangs.conjugate() * (s.p - at);
+				const Vec3 raw_v = hangs.conjugate() * s.v;
+				p.qWorldFromDriverRotation = {world.w(), world.x(), world.y(), world.z()};
+				p.qRotation = {raw.w(), raw.x(), raw.y(), raw.z()};
+				for (int i = 0; i < 3; i++) {
+					p.vecWorldFromDriverTranslation[i] = world_p[i];
+					p.vecPosition[i] = raw_p[i];
+					p.vecVelocity[i] = raw_v[i];
+				}
+			}
+			const Vec3 w = s.q.conjugate() * s.w; // The driver reports it in the device's own axes.
+			for (int i = 0; i < 3; i++) {
 				p.vecAngularVelocity[i] = w[i];
 			}
 			p.poseIsValid = s.track >= Track::DEGRADED;
@@ -382,6 +442,8 @@ private:
 	std::vector<PoseEvent> poses;
 	std::vector<ImuEvent> imus;
 	std::vector<Hide> hides;
+	std::vector<Lean> leans;
+	Lean logged{};
 	double speed{1};
 	std::atomic<bool> running{false};
 	std::thread thread;

@@ -5,10 +5,12 @@
  * @brief  Runs tracker recordings through the hidden tracker estimation.
  *
  * `info` says what is in a recording, `eval` hides trackers that were in plain
- * sight and measures how far off the estimates are, `run` replays it as it was.
+ * sight and measures how far off the estimates are, `run` replays it as it was,
+ * `level` works out which way is up.
  */
 
 #include "fbt/fbt_estimator.hpp"
+#include "fbt/fbt_level.hpp"
 #include "fbt/fbt_record.hpp"
 
 #include <algorithm>
@@ -744,6 +746,99 @@ do_run(const Options &opt, const Loaded &rec)
 	return 0;
 }
 
+/*!
+ * How the room level comes together over a recording, and whether it is the same
+ * for every device alone.
+ */
+int
+do_level(const std::string &path)
+{
+	struct Run
+	{
+		std::string name;
+		int only; //!< Device, -1 for all.
+		LevelSensor sensor{LevelConfig{}};
+	};
+	std::vector<Run> runs;
+	runs.push_back({"all", -1});
+	std::vector<Record> events;
+	if (!read_recording(path, [&](const Record &r) { events.push_back(r); }) || events.empty()) {
+		std::fprintf(stderr, "Can't read %s\n", path.c_str());
+		return 1;
+	}
+	std::map<int, int> samples;
+	std::map<int, RecordDevice> devices;
+	for (const Record &r : events) {
+		if (r.type == RecordType::DEVICE) {
+			devices[r.dev] = r.device;
+		} else if (r.type == RecordType::IMU) {
+			samples[r.dev]++;
+		}
+	}
+	for (const auto &[dev, count] : samples) {
+		runs.push_back({devices[dev].serial, dev});
+	}
+	for (Run &run : runs) {
+		for (const auto &[dev, info] : devices) {
+			if (run.only < 0 || run.only == dev) {
+				run.sensor.set_device(dev, Kind(info.kind));
+			}
+		}
+	}
+
+	auto print = [](const std::optional<LevelSensor::Up> &up) {
+		if (up) {
+			std::printf("  %5.2f %5.2f +-%.2f", up->dir.x() / up->dir.y() * 180 / M_PI,
+			            up->dir.z() / up->dir.y() * 180 / M_PI, up->sigma_deg);
+		} else {
+			std::printf("       -           ");
+		}
+	};
+	std::printf("Up, degrees off along x and z\n   time             all              lately");
+	for (size_t i = 1; i < runs.size(); i++) {
+		std::printf("  %18s", runs[i].name.c_str());
+	}
+	std::printf("\n");
+	const int64_t t0 = events.front().arrival_ns;
+	int64_t next_tick = t0;
+	double next_print = 5;
+	bool known = false;
+	for (const Record &r : events) {
+		if (r.type == RecordType::MARK && r.text.rfind("driver: ", 0) != 0) {
+			std::printf("%7.1f  %s\n", double(r.arrival_ns - t0) * 1e-9, r.text.c_str());
+		}
+		while (r.arrival_ns >= next_tick) {
+			for (Run &run : runs) {
+				run.sensor.tick(next_tick);
+			}
+			next_tick += 4000000;
+			const double t = double(next_tick - t0) * 1e-9;
+			const bool first = !known && runs[0].sensor.up().has_value();
+			known = known || first;
+			if (first || t >= next_print) {
+				next_print = first ? next_print : next_print + (t < 60 ? 5 : 15);
+				std::printf("%7.1f", t);
+				print(runs[0].sensor.up());
+				print(runs[0].sensor.up_here());
+				for (size_t i = 1; i < runs.size(); i++) {
+					print(runs[i].sensor.up());
+				}
+				std::printf("\n");
+			}
+		}
+		for (Run &run : runs) {
+			if (r.type == RecordType::POSE) {
+				run.sensor.on_pose(r.pose);
+			} else if (r.type == RecordType::IMU) {
+				run.sensor.on_imu(r.imu);
+			} else if (r.type == RecordType::ROOM) {
+				run.sensor.clear();
+			}
+		}
+	}
+	return 0;
+}
+
 int
 usage()
 {
@@ -751,7 +846,8 @@ usage()
 	             "monado-fbt-replay info <recording> [--list]\n"
 	             "monado-fbt-replay eval <recording>... [--drop hip,foot,feet,all] [--len 3,10,30]\n"
 	             "                  [--phases 4] [--warmup 60] [--rotation] [--radio] [--list] [--set name=value]\n"
-	             "monado-fbt-replay run <recording> [--csv out.csv] [--from s] [--to s] [--set name=value]\n");
+	             "monado-fbt-replay run <recording> [--csv out.csv] [--from s] [--to s] [--set name=value]\n"
+	             "monado-fbt-replay level <recording>\n");
 	return 1;
 }
 
@@ -828,6 +924,9 @@ main(int argc, char **argv)
 	}
 	if (files.empty()) {
 		return usage();
+	}
+	if (opt.command == "level") {
+		return do_level(files[0]);
 	}
 	std::vector<Loaded> recs(files.size());
 	for (size_t i = 0; i < files.size(); i++) {

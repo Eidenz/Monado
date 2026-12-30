@@ -217,6 +217,13 @@ Recorder::add_mark(int64_t arrival_ns, const std::string &text)
 	push(RecordType::MARK, arrival_ns, 0, text.data(), std::min<size_t>(text.size(), 1000));
 }
 
+void
+Recorder::add_base(int64_t arrival_ns, int dev, const Quat &q, const Vec3 &p)
+{
+	const RecordBase r = {{q.x(), q.y(), q.z(), q.w()}, {p.x(), p.y(), p.z()}};
+	push(RecordType::BASE, arrival_ns, dev, &r, sizeof(r));
+}
+
 bool
 read_recording(const std::string &path, const std::function<void(const Record &)> &on_record)
 {
@@ -308,6 +315,11 @@ read_recording(const std::string &path, const std::function<void(const Record &)
 			break;
 		}
 		case RecordType::MARK: rec.text.assign(payload.begin(), payload.end()); break;
+		case RecordType::BASE:
+			if (!take(rec.base)) {
+				continue;
+			}
+			break;
 		case RecordType::ROOM: break;
 		default: continue;
 		}
