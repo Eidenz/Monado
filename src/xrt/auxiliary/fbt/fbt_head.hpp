@@ -39,6 +39,7 @@ struct HeadLevelConfig
 	double start_deg{3};      //!< How far off the first guess may be.
 
 	double smooth_s{0.15};  //!< Anything faster is left to the driver.
+	double lag_s{0.01};     //!< Samples wait this long for the poses of the same time.
 	double max_gap_s{20};   //!< The gyro can go on without poses for this long.
 	double ready_deg{0.35}; //!< Known this well it is worth listening to.
 	double lost_deg{0.8};   //!< Not any more.
@@ -137,6 +138,15 @@ private:
 		Vec3 up;
 	};
 
+	struct Sample
+	{
+		double t;
+		Vec3 acc;
+		Vec3 gyr;
+	};
+
+	void
+	advance(const Sample &sample);
 	void
 	compare(const Pose &pose, double share);
 	void
@@ -175,7 +185,8 @@ private:
 	Vec3 learn_rate{Vec3::Zero()};
 	Mat3x12 learn_felt{Mat3x12::Zero()};
 
-	std::deque<Pose> waiting; //!< Newer than the last sample.
+	std::deque<Sample> samples; //!< Not used yet.
+	std::deque<Pose> waiting;   //!< Same.
 	Pose last{};
 	bool lost{false}; //!< And not found again yet.
 	Vec3 smooth{0, 1, 0};

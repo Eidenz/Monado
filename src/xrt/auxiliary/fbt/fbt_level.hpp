@@ -54,7 +54,8 @@ class LevelSensor
 public:
 	explicit LevelSensor(const LevelConfig &config) : config(config), tuner(config.tuning), head(config.head) {}
 
-	void
+	//! @return true if it is a new one.
+	bool
 	set_device(int dev, Kind kind);
 	void
 	on_pose(const PoseEvent &ev);

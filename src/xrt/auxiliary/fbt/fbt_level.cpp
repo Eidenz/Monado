@@ -41,18 +41,20 @@ namespace {
  *
  */
 
-void
+bool
 LevelSensor::set_device(int dev, Kind kind)
 {
-	if (devices[size_t(dev)].kind != kind) {
-		devices[size_t(dev)] = {};
-		devices[size_t(dev)].kind = kind;
-		tuner.drop_device(dev);
-		if (dev == kHmd) {
-			head = HeadLevel(config.head);
-			head_known_s = 0;
-		}
+	if (devices[size_t(dev)].kind == kind) {
+		return false;
 	}
+	devices[size_t(dev)] = {};
+	devices[size_t(dev)].kind = kind;
+	tuner.drop_device(dev);
+	if (dev == kHmd) {
+		head = HeadLevel(config.head);
+		head_known_s = 0;
+	}
+	return true;
 }
 
 void

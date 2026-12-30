@@ -164,6 +164,22 @@ HeadLevel::start(const Pose &pose)
 void
 HeadLevel::imu(double now, const Vec3 &acc, const Vec3 &gyr)
 {
+	if (!samples.empty() && now <= samples.back().t) {
+		return;
+	}
+	samples.push_back({now, acc, gyr});
+	// Poses come a little later than the samples from the same time.
+	while (samples.front().t < now - config.lag_s) {
+		const Sample next = samples.front();
+		samples.pop_front();
+		advance(next);
+	}
+}
+
+void
+HeadLevel::advance(const Sample &sample)
+{
+	const auto &[now, acc, gyr] = sample;
 	const double dt = now - t;
 	if (!(dt > 0)) {
 		return;

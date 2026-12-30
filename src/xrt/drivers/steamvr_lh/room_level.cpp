@@ -108,7 +108,7 @@ load_room_level()
 				h.accel.axes = Eigen::Map<const Mat3>(m);
 				h.accel.offset = Vec3(p[0], p[1], p[2]);
 				h.accel.unsure = head["accel_unsure"].asDouble(1);
-				h.delay = head["delay"].asDouble(1);
+				h.delay = head["sample_delay"].asDouble(1);
 				// Anything else isn't a sensor anybody would sell.
 				if (h.gyro.axes.cwiseAbs().maxCoeff() < 0.15 && h.gyro.offset.norm() < 0.3 &&
 				    h.accel.axes.cwiseAbs().maxCoeff() < 0.15 && h.accel.offset.norm() < 2 &&
@@ -177,7 +177,7 @@ save_room_level(const SavedLevel &saved)
 		matrix(h.accel.axes);
 		o << ",\n\t\t\"accel_offset\": ";
 		vec(h.accel.offset);
-		o << ",\n\t\t\"accel_unsure\": " << h.accel.unsure << ",\n\t\t\"delay\": " << h.delay;
+		o << ",\n\t\t\"accel_unsure\": " << h.accel.unsure << ",\n\t\t\"sample_delay\": " << h.delay;
 		o << "\n\t}";
 	}
 	o << "\n}\n";

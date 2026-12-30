@@ -391,10 +391,10 @@ BodyEstimation::follow_switches(int64_t now_ns)
 		}
 		if (want_level) {
 			level = std::make_unique<LevelSensor>(LevelConfig{});
-			for (int i = 0; i < kMaxDevices; i++) {
+			for (int i = kHmd + 1; i < kMaxDevices; i++) {
 				level->set_device(i, known[size_t(i)].kind);
 			}
-			known[kHmd] = {}; // Look at it again, with what is known from last time.
+			known[kHmd] = {}; // Introduced again, with what is known from last time.
 			next_refresh_ns = 0;
 			was_level = false;
 			was_headset = false;
@@ -559,8 +559,8 @@ BodyEstimation::refresh_devices(int64_t now_ns)
 				estimator->set_device(i, kind);
 			}
 			if (level) {
-				level->set_device(i, kind);
-				if (i == kHmd && dev != nullptr) {
+				const bool is_new = level->set_device(i, kind);
+				if (i == kHmd && dev != nullptr && is_new) {
 					head_serial = dev->serial;
 					if (const auto saved = Device::saved_head_sensor();
 					    saved && saved->serial == head_serial) {
