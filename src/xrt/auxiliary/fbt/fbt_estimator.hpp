@@ -76,6 +76,23 @@ struct Config
 	 */
 	double off_max_s{120};
 
+	//! Memory of a tracker that is off by more than this isn't about how it is worn now, meters.
+	double memory_off{0.30};
+	//! Seconds to look before relying on it,
+	double memory_check_s{2};
+	//! and to find out whether two of them were worn the other way round.
+	double memory_swap_s{20};
+	double memory_swap_better{0.75};
+	//! Seconds after which it is decided if one is this much better.
+	double memory_swap_early_s{2.5};
+	double memory_swap_clear{0.4};
+	//! With fewer moments like this one, being off is no surprise.
+	double familiar{0.5};
+	//! What contradicts everything known for this long is no mistake, and gets learned.
+	double misfit_learn_s{4};
+	//! And when that doesn't help, the tracker must be somewhere else on the body.
+	double misfit_forget_s{40};
+
 	double retune_s{5};
 	//! Sensor offset left after the tuning, m/s^2.
 	double tuned_offset{0.08};
@@ -132,6 +149,27 @@ public:
 	//! Positions before and after don't compare, start learning again.
 	void
 	room_changed();
+
+	/*!
+	 * What was learned in earlier sessions, to not start from nothing. Checked
+	 * against what is seen now, the trackers may be strapped on differently.
+	 *
+	 * @param hip  Which device was worn on the hips, 0 if not known.
+	 */
+	void
+	set_memory(std::vector<Snapshot> samples, int hip);
+	//! What was learned this time, for the next.
+	std::vector<Snapshot>
+	learned()
+	{
+		return store.learned();
+	}
+	//! What is left of the memory, trackers that were worn the other way round put right.
+	std::vector<Snapshot>
+	remembered()
+	{
+		return store.remembered();
+	}
 
 	void
 	on_pose(const PoseEvent &ev);
@@ -243,6 +281,10 @@ private:
 		double error_var{0};
 		bool error_known{false};
 		double misfit{0}; //!< How long it hasn't fit the body, seconds.
+		//! Working from memory, still to be checked.
+		bool from_memory{false};
+		int memory_checked{0};
+		double memory_error{0}; //!< Average.
 		HipVotes votes;
 		Estimate out;
 		Handover handover;
@@ -302,12 +344,26 @@ private:
 	run_fits();
 	void
 	forget_device(int dev);
+	void
+	forget_models_of(int dev);
+	void
+	check_worn(const Snapshot &s);
 
 	Config config;
 	std::array<Device, kMaxDevices> devices;
 	SampleStore store;
 	SensorTuner tuner;
 	int hip_dev{0};
+	//! For two trackers: how far off they are as they are and the other way round.
+	struct Worn
+	{
+		int n{0};
+		double same{0};
+		double other{0};
+		bool decided{false};
+	};
+	std::map<std::pair<int, int>, Worn> worn;
+	bool worn_open{false};
 	double next_learn{0};
 	double next_vote{0};
 	double next_refit{0};

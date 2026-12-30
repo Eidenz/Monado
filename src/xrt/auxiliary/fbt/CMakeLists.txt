@@ -16,6 +16,8 @@ add_library(
 	fbt_ins.hpp
 	fbt_level.cpp
 	fbt_level.hpp
+	fbt_memory.cpp
+	fbt_memory.hpp
 	fbt_model.cpp
 	fbt_model.hpp
 	fbt_record.cpp

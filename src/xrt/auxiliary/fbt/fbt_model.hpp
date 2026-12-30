@@ -47,6 +47,10 @@ struct Snapshot
 	}
 };
 
+//! The same moment, had these two been worn the other way round.
+Snapshot
+swapped(const Snapshot &snap, int a, int b);
+
 struct ModelConfig
 {
 	double ridge{1e-3};
@@ -57,8 +61,22 @@ struct ModelConfig
 	size_t max_samples{6000};
 	//! Forgetting time, seconds: straps move over a session.
 	double forget_s{2400};
+	//! What the oldest samples still count, and those from earlier sessions.
+	double old_weight{0.15};
 	//! Residuals above this many sigmas count less.
 	double huber{2.0};
+
+	/*
+	 * One formula doesn't suit all postures. What it got wrong in the most similar
+	 * moments is added on top.
+	 */
+	bool similar{true};
+	//! How far apart is similar: heights and distances,
+	double similar_m{0.25};
+	//! and directions.
+	double similar_turn{0.6};
+	//! It takes this many of them to believe it half.
+	double similar_half{0.3};
 };
 
 //! Predicts one tracker from one set of other devices.
@@ -83,6 +101,10 @@ public:
 	Vec3
 	predict(const Snapshot &snap, const Quat &q, double *out_sigma, Quat *out_q = nullptr) const;
 
+	//! How many moments like this it was made from, going by everything but the tracker itself.
+	double
+	familiar(const Snapshot &snap) const;
+
 private:
 	friend class SampleStore;
 	std::vector<int> ref_list;
@@ -90,6 +112,17 @@ private:
 	Eigen::MatrixXd correction; //!< features x 3, blind ones have 6 more for the rotation
 	Eigen::MatrixXd inverse;    //!< For the leverage.
 	double leverage_half{1};
+
+	//! What is compared to find similar moments, one per row.
+	Eigen::MatrixXf moments;
+	Eigen::MatrixXf missed; //!< By how much, same as the correction.
+	ModelConfig config;
+
+	Eigen::VectorXf
+	moment(const Snapshot &snap, const Mat3 &heading, const Mat3 *own) const;
+	//! @param out  What to add to the correction.
+	void
+	recall(const Eigen::VectorXf &now, Eigen::VectorXd &out) const;
 };
 
 /*!
@@ -112,6 +145,22 @@ public:
 	void
 	clear();
 
+	//! Samples from earlier sessions, replaces the ones from before.
+	void
+	set_memory(std::vector<Snapshot> samples);
+	//! Same as @ref drop_device, for those only.
+	void
+	drop_memory(int dev);
+	//! Two devices were worn the other way round then.
+	void
+	swap_memory(int a, int b);
+	//! What was learned this time.
+	std::vector<Snapshot>
+	learned();
+	//! What is left of @ref set_memory.
+	std::vector<Snapshot>
+	remembered();
+
 	size_t
 	size();
 
@@ -127,9 +176,20 @@ private:
 	ModelConfig config;
 	std::mutex mutex;
 	std::vector<Snapshot> samples;
+	std::vector<Snapshot> memory;
 	Snapshot last{};
 	uint32_t rng{12345};
 };
+
+/*!
+ * Picks what to remember. Hours of standing around must not push out the few
+ * samples there are of lying down.
+ *
+ * @param newer  Goes first, in the order of time.
+ * @param most   In total.
+ */
+std::vector<Snapshot>
+pick_memory(const std::vector<Snapshot> &newer, const std::vector<Snapshot> &older, size_t most);
 
 /*!
  * The heading of a rotation: a rotation about the up axis only, that keeps

@@ -9,6 +9,7 @@
 
 #include "fbt/fbt_estimator.hpp"
 #include "fbt/fbt_level.hpp"
+#include "fbt/fbt_memory.hpp"
 #include "fbt/fbt_record.hpp"
 
 #include <cstdio>
@@ -541,6 +542,166 @@ TEST_CASE("fbt another base station's lean doesn't carry a hidden tracker away")
 	INFO(by_gravity << " m by gravity, " << by_driver << " m by the driver");
 	CHECK(by_gravity < 0.12);
 	CHECK(by_gravity < 0.5 * by_driver);
+}
+
+namespace {
+
+//! Learned in an earlier session, by today's devices.
+std::vector<Snapshot>
+earlier()
+{
+	static const std::vector<Snapshot> samples = [] {
+		Session s{Config{}};
+		s.run(90);
+		return s.est.learned();
+	}();
+	return samples;
+}
+
+} // namespace
+
+TEST_CASE("fbt remembers earlier sessions")
+{
+	Session fresh{Config{}};
+	fresh.run(5);
+	CHECK(fresh.est.estimate(HIP).state == State::LEARNING);
+
+	const bool changed = GENERATE(false, true);
+	CAPTURE(changed);
+	Session s{Config{}};
+	s.t = 1300;
+	std::vector<Snapshot> samples = earlier();
+	REQUIRE(samples.size() > 300);
+	if (changed) {
+		// The feet were worn the other way round then.
+		for (Snapshot &x : samples) {
+			x = swapped(x, LEFT, RIGHT);
+		}
+	}
+	s.est.set_memory(samples, HIP);
+	s.run(6);
+	for (int d : {HIP, LEFT, RIGHT}) {
+		CAPTURE(d);
+		CHECK(s.est.estimate(d).state == State::READY);
+		CHECK(s.est.info(d).dropped == 0);
+	}
+	s.meddle = hide_all;
+	s.run(3);
+	for (int d : {HIP, LEFT, RIGHT}) {
+		CAPTURE(d);
+		CHECK(s.est.estimate(d).state == State::ESTIMATING);
+		CHECK(s.error(d) < 0.12);
+	}
+	// And it is put right for the next time.
+	const std::vector<Snapshot> left = s.est.remembered();
+	REQUIRE(left.size() == samples.size());
+	CHECK((left[50].p[LEFT] - earlier()[50].p[LEFT]).norm() < 1e-6f);
+}
+
+TEST_CASE("fbt memory of a tracker worn somewhere else")
+{
+	std::vector<Snapshot> samples = earlier();
+	for (Snapshot &x : samples) {
+		x.p[HIP] += Eigen::Vector3f(0, 0.55f, 0); // Around the neck.
+	}
+	Session s{Config{}};
+	s.t = 1300;
+	s.est.set_memory(samples, HIP);
+	s.run(60);
+	CHECK(s.est.info(HIP).dropped == 1);
+	CHECK(s.est.info(LEFT).dropped == 0);
+	s.meddle = hide_all;
+	s.run(3);
+	CHECK(s.error(HIP) < 0.12);
+}
+
+TEST_CASE("fbt keeps the memory in a file")
+{
+	const std::string path = (std::filesystem::temp_directory_path() / "tests_fbt_memory.bin").string();
+	std::filesystem::remove(path);
+	CHECK_FALSE(load_body_memory(path).has_value());
+
+	Serials today;
+	today[HIP] = "LHR-H";
+	today[LEFT] = "LHR-L";
+	today[RIGHT] = "LHR-R";
+	BodyMemory memory;
+	memory.update(today, earlier(), {}, HIP, 400);
+	CHECK(memory.samples.size() <= 400);
+	CHECK(memory.samples.size() > 200);
+	REQUIRE(save_body_memory(path, memory));
+
+	const std::optional<BodyMemory> back = load_body_memory(path);
+	REQUIRE(back.has_value());
+	CHECK(back->hip == "LHR-H");
+	REQUIRE(back->samples.size() == memory.samples.size());
+
+	// Switched on in another order, and one of them is at home.
+	Serials next;
+	next[7] = "LHR-L";
+	next[2] = "LHR-H";
+	const std::vector<Snapshot> mapped = back->as_devices(next);
+	REQUIRE(mapped.size() == memory.samples.size());
+	CHECK(mapped[5].mask == ((1u << kHmd) | (1u << 7) | (1u << 2)));
+	int left = 0;
+	for (size_t i = 1; i < memory.serials.size(); i++) {
+		left = memory.serials[i] == "LHR-L" ? int(i) : left;
+	}
+	CHECK((mapped[5].p[7] - memory.samples[5].p[size_t(left)]).norm() < 1e-6f);
+
+	// A session without it doesn't make it forgotten.
+	BodyMemory after = *back;
+	after.update(next, mapped, mapped, 2, 1000);
+	Serials all;
+	all[1] = "LHR-R";
+	CHECK(after.as_devices(all).size() == memory.samples.size());
+	CHECK(after.samples.size() <= 1000);
+	CHECK(back->as_devices({}).empty());
+
+	SECTION("cut off")
+	{
+		std::filesystem::resize_file(path, std::filesystem::file_size(path) - 3);
+		CHECK_FALSE(load_body_memory(path).has_value());
+	}
+	SECTION("something else")
+	{
+		std::FILE *f = std::fopen(path.c_str(), "r+b");
+		REQUIRE(f != nullptr);
+		std::fputs("nonsense", f);
+		std::fclose(f);
+		CHECK_FALSE(load_body_memory(path).has_value());
+	}
+	SECTION("broken numbers")
+	{
+		std::FILE *f = std::fopen(path.c_str(), "r+b");
+		REQUIRE(f != nullptr);
+		std::fseek(f, -8, SEEK_END);
+		const float bad = NAN;
+		std::fwrite(&bad, sizeof(bad), 1, f);
+		std::fclose(f);
+		CHECK_FALSE(load_body_memory(path).has_value());
+	}
+	std::filesystem::remove(path);
+}
+
+TEST_CASE("fbt remembers rare postures")
+{
+	std::vector<Snapshot> samples;
+	for (int i = 0; i < 5000; i++) {
+		Snapshot s;
+		s.t = i;
+		s.mask = (1u << kHmd) | (1u << HIP);
+		const bool lying = i >= 3000 && i < 3010;
+		s.q[kHmd] = turn(lying ? 1.4 : 0, Vec3::UnitX()).cast<float>();
+		s.p[kHmd] = Eigen::Vector3f(0, lying ? 0.5f : 1.6f, 0);
+		s.q[HIP].setIdentity();
+		s.p[HIP] = Eigen::Vector3f(0, lying ? 0.5f : 0.9f, 0);
+		samples.push_back(s);
+	}
+	const std::vector<Snapshot> kept = pick_memory(samples, samples, 1000);
+	CHECK(kept.size() <= 1000);
+	CHECK(kept.size() > 900);
+	CHECK(std::count_if(kept.begin(), kept.end(), [](const Snapshot &s) { return s.p[kHmd].y() < 1; }) == 20);
 }
 
 TEST_CASE("fbt sample clock")

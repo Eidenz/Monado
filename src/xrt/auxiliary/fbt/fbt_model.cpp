@@ -11,6 +11,9 @@
 #include <Eigen/Cholesky>
 
 #include <algorithm>
+#include <bit>
+#include <map>
+#include <tuple>
 #include <cmath>
 
 namespace xrt::auxiliary::fbt {
@@ -136,6 +139,63 @@ features(const Pose &hmd,
 
 } // namespace
 
+Eigen::VectorXf
+FittedModel::moment(const Snapshot &snap, const Mat3 &heading, const Mat3 *own) const
+{
+	const Mat3 yt = heading.transpose();
+	Eigen::VectorXf m(7 + 3 * long(ref_list.size()) + (own != nullptr ? 6 : 0));
+	const Pose hmd = pose_of(snap, kHmd);
+	const float far = float(1 / config.similar_m);
+	const float turned = float(1 / config.similar_turn);
+	long c = 0;
+	auto put_turn = [&](const Mat3 &r) {
+		m.segment<3>(c) = turned * (yt * r.col(1)).cast<float>();
+		m.segment<3>(c + 3) = turned * (yt * r.col(2)).cast<float>();
+		c += 6;
+	};
+	m[c++] = far * float(hmd.p.y());
+	put_turn(hmd.r);
+	for (int r : ref_list) {
+		m.segment<3>(c) = far * (yt * (snap.p[size_t(r)].cast<double>() - hmd.p)).cast<float>();
+		c += 3;
+	}
+	if (own != nullptr) {
+		put_turn(*own);
+	}
+	return m;
+}
+
+void
+FittedModel::recall(const Eigen::VectorXf &now, Eigen::VectorXd &out) const
+{
+	out = Eigen::VectorXd::Zero(missed.rows());
+	double sum = 0;
+	for (long i = 0; i < moments.cols(); i++) {
+		const float d = (moments.col(i) - now).squaredNorm();
+		if (d < 18) {
+			const double k = std::exp(-0.5 * double(d));
+			sum += k;
+			out += k * missed.col(i).cast<double>();
+		}
+	}
+	out /= sum + config.similar_half;
+}
+
+double
+FittedModel::familiar(const Snapshot &snap) const
+{
+	if (moments.cols() == 0) {
+		return 0;
+	}
+	const Mat3 heading = heading_of(snap.q[kHmd].cast<double>().toRotationMatrix());
+	const Eigen::VectorXf now = moment(snap, heading, nullptr);
+	double sum = 0;
+	for (long i = 0; i < moments.cols(); i++) {
+		sum += std::exp(-0.5 * double((moments.col(i).head(now.size()) - now).squaredNorm()));
+	}
+	return sum;
+}
+
 Vec3
 FittedModel::predict(const Snapshot &snap, const Quat &q, double *out_sigma, Quat *out_q) const
 {
@@ -160,6 +220,10 @@ FittedModel::predict(const Snapshot &snap, const Quat &q, double *out_sigma, Qua
 	Eigen::Matrix<double, Eigen::Dynamic, 1, 0, 256, 1> z(correction.rows());
 	features(hmd, refs_now, hip_slot, rt, heading, z);
 	const double leverage = std::max(0.0, z.dot(inverse * z));
+	Eigen::VectorXd similar = Eigen::VectorXd::Zero(correction.cols());
+	if (moments.cols() > 0) {
+		recall(moment(snap, heading, rt), similar);
+	}
 	const Vec3 corr = heading * (correction.leftCols<3>().transpose() * z);
 
 	// Leverage says how far the pose is from everything learned so far.
@@ -170,8 +234,8 @@ FittedModel::predict(const Snapshot &snap, const Quat &q, double *out_sigma, Qua
 	}
 	if (blind && out_q != nullptr) {
 		// Two of the axes, which only have to be made square again.
-		const Vec3 front = correction.middleCols<3>(3).transpose() * z;
-		const Vec3 up = correction.middleCols<3>(6).transpose() * z;
+		const Vec3 front = correction.middleCols<3>(3).transpose() * z + similar.segment<3>(3);
+		const Vec3 up = correction.middleCols<3>(6).transpose() * z + similar.segment<3>(6);
 		if (front.norm() > 0.1 && up.cross(front).norm() > 0.01) {
 			Mat3 r;
 			r.col(2) = front.normalized();
@@ -180,7 +244,19 @@ FittedModel::predict(const Snapshot &snap, const Quat &q, double *out_sigma, Qua
 			*out_q = Quat(Mat3(heading * r));
 		}
 	}
-	return base + trust * corr;
+	return base + trust * corr + heading * similar.head<3>();
+}
+
+Snapshot
+swapped(const Snapshot &snap, int a, int b)
+{
+	Snapshot s = snap;
+	std::swap(s.q[size_t(a)], s.q[size_t(b)]);
+	std::swap(s.p[size_t(a)], s.p[size_t(b)]);
+	s.mask &= ~((1u << a) | (1u << b));
+	s.mask |= snap.has(a) ? 1u << b : 0;
+	s.mask |= snap.has(b) ? 1u << a : 0;
+	return s;
 }
 
 bool
@@ -219,6 +295,7 @@ SampleStore::add(const Snapshot &snap)
 void
 SampleStore::drop_device(int dev)
 {
+	drop_memory(dev);
 	std::lock_guard lk(mutex);
 	for (Snapshot &s : samples) {
 		s.mask &= ~(1u << dev);
@@ -233,6 +310,99 @@ SampleStore::clear()
 	last = {};
 }
 
+void
+SampleStore::set_memory(std::vector<Snapshot> list)
+{
+	for (Snapshot &s : list) {
+		s.t = -1e9;
+	}
+	std::lock_guard lk(mutex);
+	memory = std::move(list);
+}
+
+void
+SampleStore::drop_memory(int dev)
+{
+	std::lock_guard lk(mutex);
+	for (Snapshot &s : memory) {
+		s.mask &= ~(1u << dev);
+	}
+}
+
+void
+SampleStore::swap_memory(int a, int b)
+{
+	std::lock_guard lk(mutex);
+	for (Snapshot &s : memory) {
+		s = swapped(s, a, b);
+	}
+}
+
+std::vector<Snapshot>
+SampleStore::learned()
+{
+	std::lock_guard lk(mutex);
+	return samples;
+}
+
+std::vector<Snapshot>
+SampleStore::remembered()
+{
+	std::lock_guard lk(mutex);
+	return memory;
+}
+
+std::vector<Snapshot>
+pick_memory(const std::vector<Snapshot> &newer, const std::vector<Snapshot> &older, size_t most)
+{
+	// Postures, roughly: how high the head is, how far it looks up or down, and
+	// which devices were seen.
+	std::map<std::tuple<int, int, DeviceMask>, std::vector<const Snapshot *>> postures;
+	size_t total = 0;
+	for (const std::vector<Snapshot> *list : {&newer, &older}) {
+		// The latest first.
+		for (auto it = list->rbegin(); it != list->rend(); ++it) {
+			if (!it->has(kHmd) || std::popcount(it->mask) < 2) {
+				continue;
+			}
+			const float look = it->q[kHmd].toRotationMatrix()(1, 2);
+			const int height = int(std::floor(it->p[kHmd].y() / 0.15f));
+			postures[{height, int(std::lround(look / 0.4f)), it->mask}].push_back(&*it);
+			total++;
+		}
+	}
+	// As many of each as possible without going over.
+	size_t each = total;
+	if (total > most) {
+		size_t low = 0;
+		while (low < each) {
+			const size_t mid = (low + each + 1) / 2;
+			size_t sum = 0;
+			for (const auto &[key, list] : postures) {
+				sum += std::min(list.size(), mid);
+			}
+			if (sum <= most) {
+				low = mid;
+			} else {
+				each = mid - 1;
+			}
+		}
+	}
+	std::vector<Snapshot> out;
+	for (const auto &[key, list] : postures) {
+		const size_t n = std::min(list.size(), each);
+		// Half of them the latest, the rest from all over.
+		const size_t latest = list.size() > n ? n / 2 : n;
+		for (size_t i = 0; i < latest; i++) {
+			out.push_back(*list[i]);
+		}
+		for (size_t i = latest; i < n; i++) {
+			out.push_back(*list[latest + (i - latest) * (list.size() - latest) / (n - latest)]);
+		}
+	}
+	return out;
+}
+
 size_t
 SampleStore::size()
 {
@@ -244,8 +414,9 @@ int
 SampleStore::count(DeviceMask mask)
 {
 	std::lock_guard lk(mutex);
-	return int(std::count_if(samples.begin(), samples.end(),
-	                         [mask](const Snapshot &s) { return (s.mask & mask) == mask; }));
+	const auto all = [mask](const Snapshot &s) { return (s.mask & mask) == mask; };
+	return int(std::count_if(samples.begin(), samples.end(), all) +
+	           std::count_if(memory.begin(), memory.end(), all));
 }
 
 std::shared_ptr<const FittedModel>
@@ -255,10 +426,12 @@ SampleStore::fit(int target, DeviceMask refs, bool blind, int hip, double now)
 	std::vector<Snapshot> use;
 	{
 		std::lock_guard lk(mutex);
-		use.reserve(samples.size());
-		for (const Snapshot &s : samples) {
-			if ((s.mask & need) == need) {
-				use.push_back(s);
+		use.reserve(memory.size() + samples.size());
+		for (const std::vector<Snapshot> *list : {&memory, &samples}) {
+			for (const Snapshot &s : *list) {
+				if ((s.mask & need) == need) {
+					use.push_back(s);
+				}
 			}
 		}
 	}
@@ -317,7 +490,7 @@ SampleStore::fit(int target, DeviceMask refs, bool blind, int hip, double now)
 			y.row(i).segment<3>(6) = seen.col(1).transpose();
 		}
 		z.row(i) = zi.transpose();
-		recency[i] = std::max(0.15, std::exp(-(now - s.t) / config.forget_s));
+		recency[i] = std::max(config.old_weight, std::exp(-(now - s.t) / config.forget_s));
 	}
 
 	Eigen::VectorXd w = recency;
@@ -368,6 +541,30 @@ SampleStore::fit(int target, DeviceMask refs, bool blind, int hip, double now)
 	}
 	if (!m->joints.allFinite() || !m->correction.allFinite() || !m->inverse.allFinite()) {
 		return nullptr;
+	}
+	m->config = config;
+	if (config.similar) {
+		Eigen::MatrixXf moments;
+		Eigen::MatrixXf missed(y.cols(), n);
+		for (int i = 0; i < n; i++) {
+			const Snapshot &s = use[size_t(i)];
+			const Pose t = pose_of(s, target);
+			const Mat3 &heading = headings[size_t(i)];
+			const Eigen::VectorXf mo = m->moment(s, heading, blind ? nullptr : &t.r);
+			if (i == 0) {
+				moments.resize(mo.size(), n);
+			}
+			moments.col(i) = mo;
+			// Without this yet, as it is still empty.
+			const Vec3 off = t.p - m->predict(s, s.q[size_t(target)].cast<double>(), nullptr);
+			missed.col(i).head<3>() = (heading.transpose() * off).cast<float>();
+			if (blind) {
+				missed.col(i).tail(6) =
+				    (y.row(i) - z.row(i) * m->correction).tail(6).transpose().cast<float>();
+			}
+		}
+		m->moments = std::move(moments);
+		m->missed = std::move(missed);
 	}
 	return m;
 }

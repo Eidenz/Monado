@@ -18,6 +18,7 @@
 #include "util/u_room_level.h"
 #include "util/u_tracker_estimation.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -334,6 +335,10 @@ BodyEstimation::run()
 			estimator->tick(now);
 			hand_out(now);
 			log_status(now);
+			if (now >= next_memory_save_ns) {
+				next_memory_save_ns = now + 120 * U_TIME_1S_IN_NS;
+				keep_memory(false);
+			}
 		}
 		if (level) {
 			keep_level(now);
@@ -347,6 +352,7 @@ BodyEstimation::run()
 	enabled = false;
 	if (estimator) {
 		hand_out(os_monotonic_get_ns());
+		keep_memory(true);
 	}
 }
 
@@ -362,6 +368,9 @@ BodyEstimation::follow_switches(int64_t now_ns)
 		if (enabled && !estimator) {
 			config = make_config(log_level);
 			estimator = std::make_unique<Estimator>(config, true);
+			memory = load_body_memory(lighthouse_state_dir() / "body-memory.bin");
+			memory_trackers = {};
+			next_memory_save_ns = now_ns + 120 * U_TIME_1S_IN_NS;
 			known.fill({});
 			last_state.fill(State::NONE);
 			next_refresh_ns = 0;
@@ -531,6 +540,64 @@ BodyEstimation::begin_recording(int64_t now_ns)
 }
 
 void
+BodyEstimation::give_memory(int64_t now_ns, const Serials &trackers)
+{
+	memory_trackers = trackers;
+	if (!memory) {
+		return;
+	}
+	std::vector<Snapshot> samples = memory->as_devices(trackers);
+	int hip = 0;
+	for (size_t i = 1; i < trackers.size(); i++) {
+		if (!trackers[i].empty() && trackers[i] == memory->hip) {
+			hip = int(i);
+		}
+	}
+	if (samples.empty()) {
+		return;
+	}
+	char text[96];
+	std::snprintf(text, sizeof(text), "Tracker estimation: remembers %zu moments with these trackers",
+	              samples.size());
+	BODY_INFO("%s", text);
+	if (recording) {
+		recorder.add_mark(now_ns, text);
+	}
+	estimator->set_memory(std::move(samples), hip);
+}
+
+void
+BodyEstimation::keep_memory(bool wait)
+{
+	constexpr size_t kLeast = 300; // Not worth it for less.
+	constexpr size_t kMost = 3000;
+
+	std::vector<Snapshot> learned = estimator->learned();
+	const auto with_tracker = [](const Snapshot &s) { return (s.mask & ~1u) != 0; };
+	if (size_t(std::count_if(learned.begin(), learned.end(), with_tracker)) >= kLeast) {
+		// Always on top of what there was at the start, or this session would count again and again.
+		auto save = [next = memory.value_or(BodyMemory{}), trackers = memory_trackers,
+		             learned = std::move(learned), used = estimator->remembered(), hip = estimator->hip(),
+		             level = log_level]() mutable {
+			next.update(trackers, learned, used, hip, kMost);
+			std::error_code ec;
+			std::filesystem::create_directories(lighthouse_state_dir(), ec);
+			if (!save_body_memory(lighthouse_state_dir() / "body-memory.bin", next)) {
+				U_LOG_IFL_W(level, "Tracker estimation: can't save what was learned for the next time");
+			}
+		};
+		if (memory_saving.valid()) {
+			memory_saving.wait();
+		}
+		// The disk may take its time, the trackers can't wait for it.
+		memory_saving = std::async(std::launch::async, std::move(save));
+	}
+	if (wait && memory_saving.valid()) {
+		memory_saving.wait();
+	}
+}
+
+void
 BodyEstimation::refresh_devices(int64_t now_ns)
 {
 	std::array<std::string, kMaxDevices> serials;
@@ -593,6 +660,16 @@ BodyEstimation::refresh_devices(int64_t now_ns)
 				recorder.add_device(now_ns, i, r);
 			}
 		}
+	}
+
+	Serials trackers;
+	for (size_t i = 1; i < trackers.size(); i++) {
+		if (known[i].kind == Kind::TRACKER) {
+			trackers[i] = serials[i];
+		}
+	}
+	if (estimator && trackers != memory_trackers) {
+		give_memory(now_ns, trackers);
 	}
 
 	std::lock_guard lk(channel_mutex);

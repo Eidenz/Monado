@@ -64,6 +64,11 @@ Config::set(const std::string &name, double value)
 	    {"clipped_accel", &ins.clipped_accel},
 	    {"smooth_s", &smooth_s},
 	    {"refit_s", &refit_s},
+	    {"similar_m", &model.similar_m},
+	    {"similar_turn", &model.similar_turn},
+	    {"similar_half", &model.similar_half},
+	    {"old_weight", &model.old_weight},
+	    {"memory_off", &memory_off},
 	    {"learn_hz", &learn_hz},
 	    {"settle_s", &settle_s},
 	    {"confirm_s", &confirm_s},
@@ -95,7 +100,9 @@ Config::set(const std::string &name, double value)
 		*it->second = value;
 		return true;
 	}
-	if (name == "min_samples") {
+	if (name == "similar") {
+		model.similar = value != 0;
+	} else if (name == "min_samples") {
 		model.min_samples = int(value);
 	} else if (name == "max_samples") {
 		model.max_samples = size_t(value);
@@ -240,9 +247,118 @@ Estimator::room_changed()
 }
 
 void
+Estimator::set_memory(std::vector<Snapshot> samples, int hip)
+{
+	DeviceMask known = 0;
+	for (const Snapshot &s : samples) {
+		known |= s.mask;
+	}
+	store.set_memory(std::move(samples));
+	for (int i = 1; i < kMaxDevices; i++) {
+		Device &d = devices[size_t(i)];
+		if (((known >> i) & 1) != 0 && d.kind == Kind::TRACKER) {
+			d.from_memory = true;
+			d.memory_checked = 0;
+			d.memory_error = 0;
+		}
+	}
+	if (hip_dev == 0 && hip > 0 && hip < kMaxDevices && devices[size_t(hip)].kind == Kind::TRACKER) {
+		hip_dev = hip;
+	}
+	worn.clear();
+	worn_open = true;
+	next_refit = 0;
+	std::lock_guard lk(fit_mutex);
+	generation++;
+	models.clear();
+	requested.clear();
+	queue.clear();
+}
+
+/*!
+ * Feet trackers look all the same. Does the memory fit better with two of them
+ * changed over?
+ */
+void
+Estimator::check_worn(const Snapshot &s)
+{
+	auto miss = [&](const Snapshot &x, int i) {
+		ModelPtr m;
+		{
+			std::lock_guard lk(fit_mutex);
+			if (auto it = models.find({i, x.mask & ~(1u << i) & ~1u, false}); it != models.end()) {
+				m = it->second;
+			}
+		}
+		const Vec3 p = x.p[size_t(i)].cast<double>();
+		return m == nullptr ? -1.0
+		                    : std::min((m->predict(x, x.q[size_t(i)].cast<double>(), nullptr) - p).norm(), 1.0);
+	};
+	bool open = false;
+	for (int a = 1; a < kMaxDevices; a++) {
+		for (int b = a + 1; b < kMaxDevices; b++) {
+			if (!devices[size_t(a)].from_memory || !devices[size_t(b)].from_memory) {
+				continue;
+			}
+			Worn &w = worn[{a, b}];
+			if (w.decided) {
+				continue;
+			}
+			open = true;
+			if (!s.has(a) || !s.has(b)) {
+				continue;
+			}
+			const Snapshot x = swapped(s, a, b);
+			const double same_a = miss(s, a);
+			const double same_b = miss(s, b);
+			const double other_a = miss(x, a);
+			const double other_b = miss(x, b);
+			if (same_a < 0 || same_b < 0 || other_a < 0 || other_b < 0) {
+				continue;
+			}
+			w.n++;
+			w.same += (same_a + same_b - w.same) / w.n;
+			w.other += (other_a + other_b - w.other) / w.n;
+			const double least = std::min(w.same, w.other);
+			const double most = std::max(w.same, w.other);
+			w.decided = w.n >= config.memory_swap_s * config.learn_hz ||
+			            (w.n >= config.memory_swap_early_s * config.learn_hz &&
+			             least < config.memory_swap_clear * most);
+			if (w.decided && w.other < config.memory_swap_better * w.same) {
+				store.swap_memory(a, b);
+				if (hip_dev == a || hip_dev == b) {
+					hip_dev = 0;
+				}
+				for (int i : {a, b}) {
+					devices[size_t(i)].memory_checked = 0;
+					devices[size_t(i)].memory_error = 0;
+					devices[size_t(i)].error_known = false;
+				}
+				worn.clear();
+				worn_open = false;
+				next_refit = 0;
+				std::lock_guard lk(fit_mutex);
+				generation++;
+				models.clear();
+				requested.clear();
+				queue.clear();
+				return;
+			}
+		}
+	}
+	worn_open = open;
+}
+
+void
 Estimator::forget_device(int dev)
 {
 	store.drop_device(dev);
+	forget_models_of(dev);
+}
+
+void
+Estimator::forget_models_of(int dev)
+{
 	std::lock_guard lk(fit_mutex);
 	generation++;
 	for (auto it = models.begin(); it != models.end();) {
@@ -645,6 +761,10 @@ Estimator::learn(double now)
 		}
 	}
 
+	if (worn_open) {
+		check_worn(s);
+	}
+
 	// How well would we have done just now?
 	DeviceMask contradicting = 0;
 	for (int i = 1; i < kMaxDevices; i++) {
@@ -668,14 +788,41 @@ Estimator::learn(double now)
 		}
 		double sigma = 0;
 		const double e = (m->predict(s, s.q[size_t(i)].cast<double>(), &sigma) - p).norm();
+		if (d.from_memory) {
+			d.memory_checked++;
+			d.memory_error += (e - d.memory_error) / d.memory_checked;
+			if (!worn_open && d.memory_checked >= config.memory_check_s * config.learn_hz &&
+			    d.memory_error > config.memory_off) {
+				// Worn differently today.
+				d.from_memory = false;
+				d.error_known = false;
+				d.misfit = 0;
+				d.dropped++;
+				if (hip_dev == i) {
+					hip_dev = 0;
+				}
+				store.drop_memory(i);
+				forget_models_of(i);
+				continue;
+			}
+			if (d.memory_checked > 60 * config.learn_hz) {
+				d.from_memory = false; // Good.
+			}
+		}
 		// Off by a lot in a pose we know. Sigma is large in new poses, those
 		// are allowed to surprise us and are what we want to learn from.
-		const bool contradicts = e > std::max(0.25, 6 * sigma);
+		bool contradicts = e > std::max(0.25, 6 * sigma);
+		if (contradicts && config.model.similar) {
+			// Lying down for the first time is no reason to doubt the tracker.
+			contradicts = m->familiar(s) > config.familiar;
+		}
 		d.misfit += (contradicts ? 1.0 : -2.0) / config.learn_hz;
 		d.misfit = std::max(d.misfit, 0.0);
 		if (contradicts) {
 			// A reflection, most likely, which must not be learned.
-			contradicting |= 1u << i;
+			if (d.misfit < config.misfit_learn_s) {
+				contradicting |= 1u << i;
+			}
 		} else {
 			if (!d.error_known) {
 				d.error_known = true;
@@ -684,7 +831,7 @@ Estimator::learn(double now)
 			d.error_var += (1.0 / (config.learn_hz * 20)) * (e * e - d.error_var);
 		}
 		// Taken off, or strapped on elsewhere: what we know is about the old spot.
-		if (d.misfit > 12) {
+		if (d.misfit > config.misfit_forget_s) {
 			d.misfit = 0;
 			d.error_known = false;
 			d.dropped++;
@@ -725,6 +872,9 @@ Estimator::capable(int dev, DeviceMask refs)
 	}
 	if (!config.use_model) {
 		return true;
+	}
+	if (d.from_memory && d.memory_checked < config.memory_check_s * config.learn_hz) {
+		return false;
 	}
 	std::lock_guard lk(fit_mutex);
 	auto it = models.find({dev, refs, false});

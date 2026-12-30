@@ -10,6 +10,7 @@
 
 #include "fbt/fbt_estimator.hpp"
 #include "fbt/fbt_level.hpp"
+#include "fbt/fbt_memory.hpp"
 #include "fbt/fbt_record.hpp"
 
 #include "util/u_logging.h"
@@ -19,8 +20,10 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -114,6 +117,12 @@ private:
 	record_room(int64_t now_ns);
 	void
 	begin_recording(int64_t now_ns);
+	//! Give the estimator what is known from earlier sessions, for the trackers that are there.
+	void
+	give_memory(int64_t now_ns, const xrt::auxiliary::fbt::Serials &trackers);
+	//! Keep what was learned for the next session.
+	void
+	keep_memory(bool wait);
 
 	Context &ctx;
 	const u_logging_level log_level;
@@ -160,6 +169,11 @@ private:
 		xrt::auxiliary::fbt::Vec3 p{xrt::auxiliary::fbt::Vec3::Zero()};
 	};
 	std::array<RecordedBase, xrt::auxiliary::fbt::kMaxDevices> recorded_bases;
+	//! As it was at the start, see @ref give_memory.
+	std::optional<xrt::auxiliary::fbt::BodyMemory> memory;
+	xrt::auxiliary::fbt::Serials memory_trackers;
+	int64_t next_memory_save_ns{0};
+	std::future<void> memory_saving;
 	int64_t next_status_ns{0};
 	int64_t next_estimate_record_ns{0};
 	int last_hip{0};

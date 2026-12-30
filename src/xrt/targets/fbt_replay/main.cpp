@@ -7,10 +7,12 @@
  * `info` says what is in a recording, `eval` hides trackers that were in plain
  * sight and measures how far off the estimates are, `run` replays it as it was,
  * `level` works out which way is up.
+ * `learn` makes a memory for the service out of recordings.
  */
 
 #include "fbt/fbt_estimator.hpp"
 #include "fbt/fbt_level.hpp"
+#include "fbt/fbt_memory.hpp"
 #include "fbt/fbt_record.hpp"
 
 #include <algorithm>
@@ -37,6 +39,7 @@ struct Options
 	int phases{4};
 	double warmup{60};
 	std::string csv;
+	std::string out;
 	double from{0};
 	double to{1e18};
 	bool with_rotation{false};
@@ -847,6 +850,56 @@ do_level(const std::string &path)
 	return 0;
 }
 
+/*!
+ * What the service would remember after these sessions, oldest first.
+ */
+int
+do_learn(const Options &opt, const std::vector<std::string> &files)
+{
+	BodyMemory memory;
+	for (const std::string &file : files) {
+		Loaded rec;
+		if (!load(file, rec)) {
+			return 1;
+		}
+		Estimator est(opt.config, false);
+		Serials trackers;
+		for (const auto &[dev, d] : rec.devices) {
+			est.set_device(dev, Kind(d.kind));
+			if (Kind(d.kind) == Kind::TRACKER) {
+				trackers[size_t(dev)] = d.serial;
+			}
+		}
+		if (std::vector<Snapshot> before = memory.as_devices(trackers); !before.empty()) {
+			int hip = 0;
+			for (size_t i = 1; i < trackers.size(); i++) {
+				hip = !trackers[i].empty() && trackers[i] == memory.hip ? int(i) : hip;
+			}
+			est.set_memory(std::move(before), hip);
+		}
+		int64_t next_tick = rec.t0;
+		for (const Item &r : rec.records) {
+			for (; next_tick <= r.arrival_ns; next_tick += 4'000'000) {
+				est.tick(next_tick);
+			}
+			switch (r.type) {
+			case RecordType::POSE: est.on_pose(rec.poses[r.index]); break;
+			case RecordType::IMU: est.on_imu(rec.imus[r.index]); break;
+			case RecordType::ROOM: est.room_changed(); break;
+			default: break;
+			}
+		}
+		const size_t learned = est.learned().size();
+		memory.update(trackers, est.learned(), est.remembered(), est.hip(), 3000);
+		std::printf("%s: %zu new moments, remembers %zu\n", file.c_str(), learned, memory.samples.size());
+	}
+	if (opt.out.empty() || !save_body_memory(opt.out, memory)) {
+		std::fprintf(stderr, "Can't write %s\n", opt.out.empty() ? "without --out" : opt.out.c_str());
+		return 1;
+	}
+	return 0;
+}
+
 int
 usage()
 {
@@ -855,7 +908,8 @@ usage()
 	             "monado-fbt-replay eval <recording>... [--drop hip,foot,feet,all] [--len 3,10,30]\n"
 	             "                  [--phases 4] [--warmup 60] [--rotation] [--radio] [--list] [--set name=value]\n"
 	             "monado-fbt-replay run <recording> [--csv out.csv] [--from s] [--to s] [--set name=value]\n"
-	             "monado-fbt-replay level <recording>\n");
+	             "monado-fbt-replay level <recording>\n"
+	             "monado-fbt-replay learn <recording>... --out body-memory.bin\n");
 	return 1;
 }
 
@@ -901,6 +955,8 @@ main(int argc, char **argv)
 			opt.warmup = std::atof(value().c_str());
 		} else if (a == "--csv") {
 			opt.csv = value();
+		} else if (a == "--out") {
+			opt.out = value();
 		} else if (a == "--from") {
 			opt.from = std::atof(value().c_str());
 		} else if (a == "--to") {
@@ -935,6 +991,9 @@ main(int argc, char **argv)
 	}
 	if (opt.command == "level") {
 		return do_level(files[0]);
+	}
+	if (opt.command == "learn") {
+		return do_learn(opt, files);
 	}
 	std::vector<Loaded> recs(files.size());
 	for (size_t i = 0; i < files.size(); i++) {
