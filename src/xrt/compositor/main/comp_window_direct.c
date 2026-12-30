@@ -192,6 +192,10 @@ comp_window_direct_create_surface(struct comp_target_swapchain *cts,
 		COMP_ERROR(cts->base.c, "vk_enumerate_physical_display_plane_properties: %s", vk_str_result(ret));
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
+	if (plane_property_count == 0) {
+		COMP_ERROR(cts->base.c, "No Vulkan display planes available");
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
 
 	// Select the plane.
 	//! @todo actually select the plane.

@@ -1283,15 +1283,17 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
 }
 
 void
-comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
+comp_target_swapchain_release_surface(struct comp_target_swapchain *cts)
 {
 	struct vk_bundle *vk = get_vk(cts);
 
-	// Thread if it has been started must be stopped first.
+	// Thread if it has been started must be stopped first, it uses the display.
 	if (cts->vblank.thread_running) {
-		// Destroy also stops the thread.
-		os_thread_helper_destroy(&cts->vblank.event_thread);
+		os_thread_helper_stop_and_wait(&cts->vblank.event_thread);
 		cts->vblank.thread_running = false;
+		cts->vblank.should_wait = false;
+		cts->vblank.event_active = false;
+		cts->vblank.last_vblank_ns = 0;
 	}
 
 	destroy_image_views(cts);
@@ -1311,6 +1313,19 @@ comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 		    NULL);               //
 		cts->surface.handle = VK_NULL_HANDLE;
 	}
+}
+
+void
+comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
+{
+	// Thread if it has been started must be stopped first.
+	if (cts->vblank.thread_running) {
+		// Destroy also stops the thread.
+		os_thread_helper_destroy(&cts->vblank.event_thread);
+		cts->vblank.thread_running = false;
+	}
+
+	comp_target_swapchain_release_surface(cts);
 
 	target_fini_semaphores(cts);
 

@@ -56,6 +56,9 @@
 DEBUG_GET_ONCE_LOG_OPTION(comp_frame_lag_level, "XRT_COMP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_WARN)
 #define LOG_FRAME_LAG(...) U_LOG_IFL(debug_get_log_option_comp_frame_lag_level(), u_log_get_global_level(), __VA_ARGS__)
 
+//! How long to wait before trying to create the target's images again, after they couldn't be created or were lost.
+#define IMAGES_RETRY_INTERVAL_NS (500 * U_TIME_1MS_IN_NS)
+
 /*
  *
  * Helper macros for adding semaphores to lists.
@@ -131,6 +134,15 @@ struct comp_renderer
 
 	//! Off-thread writer for in-headset screenshots.
 	struct comp_screenshot screenshot;
+
+	/*!
+	 * The target couldn't create its images or can't hand them out any more,
+	 * new ones are needed before anything can be rendered again.
+	 */
+	bool images_lost;
+
+	//! When we last tried to create the images, to not retry on every frame.
+	int64_t last_create_ns;
 
 	//! @}
 
@@ -545,6 +557,10 @@ renderer_close_renderings_and_fences(struct comp_renderer *r)
 /*!
  * @brief Ensure that target images and renderings are created, if possible.
  *
+ * Creating the images can fail for as long as the display doesn't accept them,
+ * for instance while a headset in direct mode is starting up. In that case this
+ * function returns false and later calls try again, but not on every frame.
+ *
  * @param r Self pointer
  * @param force_recreate If true, will tear down and re-create images and renderings, e.g. for a resize
  *
@@ -565,10 +581,17 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 	}
 
 	// We will create images if we don't have any images or if we were told to recreate them.
-	bool create = force_recreate || !comp_target_has_images(target) || (r->buffer_count == 0);
+	bool create = force_recreate || r->images_lost || !comp_target_has_images(target) || (r->buffer_count == 0);
 	if (!create) {
 		return true;
 	}
+
+	int64_t now_ns = os_monotonic_get_ns();
+	if (!force_recreate && now_ns - r->last_create_ns < IMAGES_RETRY_INTERVAL_NS) {
+		// Just tried, give the display some time.
+		return false;
+	}
+	r->last_create_ns = now_ns;
 
 	COMP_DEBUG(c, "Creating images and renderings (force_recreate: %s).", force_recreate ? "true" : "false");
 
@@ -611,6 +634,19 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 	}
 
 	comp_target_create_images(target, &info, r->c->base.vk.main_queue);
+
+	if (!comp_target_has_images(target) || target->image_count == 0) {
+		if (!r->images_lost) {
+			COMP_WARN(c, "The target has no images, not rendering until it does.");
+		}
+		r->images_lost = true;
+		return false;
+	}
+
+	if (r->images_lost) {
+		COMP_INFO(c, "The target has images again.");
+		r->images_lost = false;
+	}
 
 	bool pre_rotate = false;
 	if (target->surface_transform & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
@@ -658,6 +694,9 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 
 	// Try to early-allocate these, in case we can.
 	renderer_ensure_images_and_renderings(r, false);
+
+	// If that failed the first frame should still try right away.
+	r->last_create_ns = 0;
 
 	struct vk_bundle *vk = &r->c->base.vk;
 
@@ -790,6 +829,10 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	return ret;
 }
 
+/*!
+ * Acquires the next image from the target, comp_renderer::acquired_buffer stays
+ * negative if there is none to render to.
+ */
 static void
 renderer_acquire_swapchain_image(struct comp_renderer *r)
 {
@@ -823,6 +866,14 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(r->c, "comp_target_acquire: %s", vk_str_result(ret));
+
+		/*
+		 * There is no image to render to. With the likes of
+		 * VK_ERROR_SURFACE_LOST_KHR there won't be until the images
+		 * have been re-created, so the next frames will try that.
+		 */
+		r->images_lost = true;
+		return;
 	}
 
 	r->acquired_buffer = buffer_index;
@@ -876,7 +927,8 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 {
 	struct comp_compositor *c = r->c;
 
-	if (!comp_target_check_ready(c->target)) {
+	// Presenting might have tried to re-create the images and failed.
+	if (!comp_target_check_ready(c->target) || !comp_target_has_images(c->target)) {
 		return;
 	}
 
@@ -1093,6 +1145,24 @@ dispatch_compute(struct comp_renderer *r,
  *
  */
 
+/*!
+ * Finish the current frame without having rendered anything.
+ */
+static void
+renderer_skip_frame(struct comp_renderer *r)
+{
+	struct comp_target *ct = r->c->target;
+	struct comp_compositor *c = r->c;
+
+	// Need to emulate rendering for the timing.
+	//! @todo This should be discard.
+	comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+	comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+
+	// Clear the rendering frame.
+	comp_frame_clear_locked(&c->frame.rendering);
+}
+
 XRT_CHECK_RESULT xrt_result_t
 comp_renderer_draw(struct comp_renderer *r)
 {
@@ -1113,13 +1183,7 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	// Are we ready to render? No - skip rendering.
 	if (!comp_target_check_ready(r->c->target)) {
-		// Need to emulate rendering for the timing.
-		//! @todo This should be discard.
-		comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
-		comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
-
-		// Clear the rendering frame.
-		comp_frame_clear_locked(&c->frame.rendering);
+		renderer_skip_frame(r);
 		return XRT_SUCCESS;
 	}
 
@@ -1133,6 +1197,12 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 
 	comp_target_update_timings(ct);
+
+	// Did we get an image to render to? No - skip rendering.
+	if (r->acquired_buffer < 0) {
+		renderer_skip_frame(r);
+		return XRT_SUCCESS;
+	}
 
 	// Hardcoded for now.
 	const uint32_t view_count = c->nr.view_count;

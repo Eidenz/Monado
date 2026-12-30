@@ -167,6 +167,10 @@ compositor_end_session(struct xrt_compositor *xc)
 	struct comp_compositor *c = comp_compositor(xc);
 	COMP_DEBUG(c, "END_SESSION");
 
+	if (c->target != NULL) {
+		comp_target_rendering_stopped(c->target);
+	}
+
 	compositor_session_cleanup(c);
 
 	return XRT_SUCCESS;

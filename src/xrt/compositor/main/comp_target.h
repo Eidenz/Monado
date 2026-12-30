@@ -260,6 +260,14 @@ struct comp_target
 	 */
 	void (*flush)(struct comp_target *ct);
 
+	/*!
+	 * Rendering stops until there is an app to render for, none of the
+	 * functions used for rendering are called until then.
+	 *
+	 * Optional, may be NULL.
+	 */
+	void (*rendering_stopped)(struct comp_target *ct);
+
 
 	/*
 	 *
@@ -548,6 +556,22 @@ comp_target_flush(struct comp_target *ct)
 	COMP_TRACE_MARKER();
 
 	ct->flush(ct);
+}
+
+/*!
+ * @copydoc comp_target::rendering_stopped
+ *
+ * @public @memberof comp_target
+ * @ingroup comp_main
+ */
+static inline void
+comp_target_rendering_stopped(struct comp_target *ct)
+{
+	COMP_TRACE_MARKER();
+
+	if (ct->rendering_stopped != NULL) {
+		ct->rendering_stopped(ct);
+	}
 }
 
 /*!
