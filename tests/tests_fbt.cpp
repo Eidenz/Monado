@@ -512,6 +512,37 @@ TEST_CASE("fbt copes with a leaning room and uncalibrated sensors")
 	CHECK(error[1] < 0.5 * error[0]);
 }
 
+TEST_CASE("fbt another base station's lean doesn't carry a hidden tracker away")
+{
+	// The one that saw it last has it leaning over by 3.5 degrees more.
+	auto drift = [](double tilt_sigma) {
+		Config config;
+		config.ins.pose_sigma_tilt = tilt_sigma;
+		config.use_model = false; // Only the samples, for as long as they are any good.
+		config.alone_s = 10;
+		Session s(config);
+		s.run(60);
+		s.meddle = [](PoseEvent &ev) {
+			if (ev.dev == HIP) {
+				ev.q = turn(3.5 * M_PI / 180, Vec3(1, 0, 0.4)) * ev.q;
+			}
+		};
+		s.run(6);
+		s.meddle = [&](PoseEvent &ev) {
+			if (ev.dev == HIP) {
+				hide_all(ev);
+			}
+		};
+		s.run(1);
+		return s.error(HIP);
+	};
+	const double by_gravity = drift(Config{}.ins.pose_sigma_tilt);
+	const double by_driver = drift(0.003);
+	INFO(by_gravity << " m by gravity, " << by_driver << " m by the driver");
+	CHECK(by_gravity < 0.12);
+	CHECK(by_gravity < 0.5 * by_driver);
+}
+
 TEST_CASE("fbt sample clock")
 {
 	SampleClock clock;

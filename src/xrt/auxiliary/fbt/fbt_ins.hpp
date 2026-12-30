@@ -237,6 +237,11 @@ struct InsConfig
 	double gyro_bias_walk{0.0001};
 	double pose_sigma_p{0.0015};
 	double pose_sigma_q{0.003};
+	/*!
+	 * Same for how far it leans over, against gravity. The base stations don't
+	 * agree on that, it changes by degrees with who sees the tracker.
+	 */
+	double pose_sigma_tilt{0.1};
 	double coast_accel{4.0};    //!< Without samples: how hard a body moves.
 	double coast_damping_s{0.35};
 
@@ -266,7 +271,7 @@ public:
 		return running;
 	}
 
-	//! Start over from a known pose, sensor biases are kept.
+	//! Start over from a known pose, sensor biases are kept, and which way is up if that was known.
 	void
 	reset(double t, const Quat &q, const Vec3 &p, const Vec3 &v);
 
@@ -374,6 +379,8 @@ private:
 	propagate(double dt, const Vec3 &acc, const Vec3 &gyr);
 	void
 	correct(const Eigen::Matrix<double, 3, 15> &h, const Vec3 &residual, double sigma, double since);
+	Quat
+	turned_like(const Quat &mq) const;
 	bool
 	past_at(double at, Past &out) const;
 	bool

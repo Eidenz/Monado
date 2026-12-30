@@ -691,15 +691,16 @@ RailDetector::check(const Vec3 &raw_acc, uint32_t off_scale)
 void
 Ins::reset(double t0, const Quat &q0, const Vec3 &p0, const Vec3 &v0)
 {
+	const bool loose = config.pose_sigma_tilt > config.pose_sigma_q;
+	q = loose && running && std::abs(t0 - t) < 0.1 ? turned_like(q0) : q0.normalized();
 	t = t0;
-	q = q0.normalized();
 	p = p0;
 	v = v0;
 	const Mat15 old = cov;
 	cov.setZero();
 	cov.diagonal().segment<3>(0).setConstant(0.003 * 0.003);
 	cov.diagonal().segment<3>(3).setConstant(0.15 * 0.15);
-	cov.diagonal().segment<3>(6).setConstant(0.01 * 0.01);
+	cov.diagonal().segment<3>(6).setConstant(loose ? 0.03 * 0.03 : 0.01 * 0.01);
 	if (have_bias) {
 		cov.block<6, 6>(9, 9) = old.block<6, 6>(9, 9);
 	} else {
@@ -905,7 +906,25 @@ Ins::correct_pose(double at, const Quat &mq, const Vec3 &mp)
 	}
 	correct(part(0), mp - was.p, config.pose_sigma_p, at);
 	past_at(at, was);
-	correct(part(6), quat_log(was.q.conjugate() * mq), config.pose_sigma_q, at);
+	// Around the vertical first, then the other two.
+	const Mat3 room = was.q.toRotationMatrix();
+	Mat3 weight = Mat3::Identity();
+	weight(0, 0) = weight(2, 2) = config.pose_sigma_q / std::max(config.pose_sigma_tilt, config.pose_sigma_q);
+	Eigen::Matrix<double, 3, 15> h = Eigen::Matrix<double, 3, 15>::Zero();
+	h.block<3, 3>(0, 6) = weight * room;
+	correct(h, weight * room * quat_log(was.q.conjugate() * mq), config.pose_sigma_q, at);
+}
+
+//! That rotation, but leaning the way we think.
+Quat
+Ins::turned_like(const Quat &mq) const
+{
+	const Quat off = mq * q.conjugate();
+	Quat heading(off.w(), 0, off.y(), 0);
+	if (heading.norm() < 0.1) {
+		return mq.normalized();
+	}
+	return (heading.normalized() * q).normalized();
 }
 
 double
