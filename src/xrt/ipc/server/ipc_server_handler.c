@@ -12,6 +12,7 @@
 
 #include "util/u_device.h"
 #include "util/u_tracker_estimation.h"
+#include "util/u_room_level.h"
 #include "util/u_misc.h"
 #include "util/u_handles.h"
 #include "util/u_pretty_print.h"
@@ -1738,6 +1739,30 @@ xrt_result_t
 ipc_handle_system_get_tracker_recording(volatile struct ipc_client_state *_ics, uint32_t *out_recording)
 {
 	*out_recording = u_tracker_estimation_get_recording() ? 1u : 0u;
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_system_set_room_leveling(volatile struct ipc_client_state *_ics, uint32_t enabled)
+{
+	struct ipc_server *s = _ics->server;
+
+	IPC_INFO(s, "System setting room leveling to %s.", enabled ? "on" : "off");
+
+	u_room_level_set_enabled(enabled != 0);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_system_get_room_leveling(volatile struct ipc_client_state *_ics,
+                                    uint32_t *out_enabled,
+                                    uint32_t *out_state,
+                                    float *out_lean_deg)
+{
+	*out_enabled = u_room_level_get_enabled() ? 1u : 0u;
+	*out_state = (uint32_t)u_room_level_get_state(out_lean_deg);
 
 	return XRT_SUCCESS;
 }

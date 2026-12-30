@@ -9,6 +9,7 @@
 #pragma once
 
 #include "fbt/fbt_estimator.hpp"
+#include "fbt/fbt_level.hpp"
 #include "fbt/fbt_record.hpp"
 
 #include "util/u_logging.h"
@@ -17,6 +18,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -61,6 +63,10 @@ public:
 	void
 	room_changed();
 
+	//! What the driver logs. The part about the room is worth keeping with a recording.
+	void
+	driver_said(const char *text);
+
 	/*
 	 * Motion samples, straight from the driver.
 	 */
@@ -103,6 +109,10 @@ private:
 	void
 	log_status(int64_t now_ns);
 	void
+	keep_level(int64_t now_ns);
+	void
+	record_room(int64_t now_ns);
+	void
 	begin_recording(int64_t now_ns);
 
 	Context &ctx;
@@ -116,6 +126,9 @@ private:
 	std::vector<xrt::auxiliary::fbt::PoseEvent> pose_queue;
 	std::vector<xrt::auxiliary::fbt::ImuEvent> imu_queue;
 	bool room_queue{false};
+	//! The latest of @ref driver_said, by time.
+	std::deque<std::pair<int64_t, std::string>> said;
+	size_t said_new{0}; //!< How many of them weren't recorded yet.
 
 	mutable std::mutex channel_mutex;
 	std::array<Channel, MAX_CHANNELS> channels;
@@ -130,6 +143,17 @@ private:
 	std::array<xrt::auxiliary::fbt::State, xrt::auxiliary::fbt::kMaxDevices> last_state{};
 	bool enabled{false};
 	bool recording{false};
+	//! While the room is kept level.
+	std::unique_ptr<xrt::auxiliary::fbt::LevelSensor> level;
+	bool was_level{false};
+	int last_relevels{0};
+	struct RecordedBase
+	{
+		bool known{false};
+		xrt::auxiliary::fbt::Quat q{xrt::auxiliary::fbt::Quat::Identity()};
+		xrt::auxiliary::fbt::Vec3 p{xrt::auxiliary::fbt::Vec3::Zero()};
+	};
+	std::array<RecordedBase, xrt::auxiliary::fbt::kMaxDevices> recorded_bases;
 	int64_t next_status_ns{0};
 	int64_t next_estimate_record_ns{0};
 	int last_hip{0};

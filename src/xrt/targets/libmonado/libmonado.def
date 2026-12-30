@@ -31,6 +31,8 @@ EXPORTS
     mnd_root_get_tracker_estimation
     mnd_root_set_tracker_recording
     mnd_root_get_tracker_recording
+    mnd_root_set_room_leveling
+    mnd_root_get_room_leveling
     mnd_root_get_device_estimation_state
     mnd_root_get_device_brightness
     mnd_root_set_device_brightness

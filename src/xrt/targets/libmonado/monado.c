@@ -714,6 +714,41 @@ mnd_root_get_tracker_recording(mnd_root_t *root, bool *out_on)
 }
 
 mnd_result_t
+mnd_root_set_room_leveling(mnd_root_t *root, bool on)
+{
+	CHECK_NOT_NULL(root);
+
+	xrt_result_t r = ipc_call_system_set_room_leveling(&root->ipc_c, on ? 1u : 0u);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to set room leveling.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	return MND_SUCCESS;
+}
+
+mnd_result_t
+mnd_root_get_room_leveling(mnd_root_t *root, bool *out_on, mnd_room_level_state_t *out_state, float *out_lean_deg)
+{
+	CHECK_NOT_NULL(root);
+	CHECK_NOT_NULL(out_on);
+	CHECK_NOT_NULL(out_state);
+	CHECK_NOT_NULL(out_lean_deg);
+
+	uint32_t on = 0;
+	uint32_t state = 0;
+	xrt_result_t r = ipc_call_system_get_room_leveling(&root->ipc_c, &on, &state, out_lean_deg);
+	if (r != XRT_SUCCESS) {
+		PE("Failed to get room leveling.\n");
+		return MND_ERROR_OPERATION_FAILED;
+	}
+
+	*out_on = on != 0;
+	*out_state = (mnd_room_level_state_t)state;
+	return MND_SUCCESS;
+}
+
+mnd_result_t
 mnd_root_get_device_count(mnd_root_t *root, uint32_t *out_device_count)
 {
 	CHECK_NOT_NULL(root);

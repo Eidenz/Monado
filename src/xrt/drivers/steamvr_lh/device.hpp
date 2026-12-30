@@ -19,6 +19,7 @@
 #include "xrt/xrt_config_drivers.h"
 
 #include "fbt/fbt_estimator.hpp"
+#include "fbt/fbt_level.hpp"
 
 #include "vp2/vp2_hid.h"
 #ifdef XRT_BUILD_DRIVER_PIMAX_P2
@@ -155,6 +156,30 @@ public:
 	void
 	set_driver(vr::ITrackedDeviceServerDriver *new_driver);
 
+	using RoomFrame = xrt::auxiliary::fbt::RoomFrame;
+	using LevelUp = std::optional<xrt::auxiliary::fbt::LevelSensor::Up>;
+
+	//! Keep the room level, or leave it to the driver.
+	//! @return true if what @ref feed_estimation passes on doesn't compare to before.
+	static bool
+	set_leveling(bool enabled);
+
+	struct LevelStatus
+	{
+		bool level;
+		double lean_deg;
+		int relevels;
+		//! Only if there is something new to save.
+		std::optional<xrt::auxiliary::fbt::SavedLevel> save;
+	};
+	//! Run regularly with what was measured, see @ref RoomFrame::advance.
+	static LevelStatus
+	advance_level(double now, const LevelUp &up, const LevelUp &here);
+
+	//! See @ref RoomFrame::base.
+	static bool
+	room_base(int dev, xrt::auxiliary::fbt::Quat &out_q, xrt::auxiliary::fbt::Vec3 &out_p);
+
 	//! Re-read SteamVR's room setup if its files changed (at most once a second).
 	//! @return true if the play space moved.
 	static bool
@@ -178,7 +203,9 @@ protected:
 	std::vector<xrt_input> inputs_vec;
 	//! Room setup transform applied to every pose, see @ref poll_chaperone.
 	inline static xrt_pose chaperone = XRT_POSE_IDENTITY;
-	//! Guards @ref chaperone: update_pose reads it on the driver's threads.
+	//! Puts the driver's poses in the room, by that and by what is up.
+	inline static RoomFrame room_frame{};
+	//! Guards both: update_pose reads them on the driver's threads.
 	inline static std::mutex chaperone_mutex;
 	const InputClass *input_class{nullptr};
 	std::string manufacturer;
@@ -250,9 +277,13 @@ private:
 	//! Since when a jumped pose is held back (`dark_mutex`).
 	mutable int64_t held_back_since{0};
 
+	//! How a pose of this device gets from the driver's world to the room.
+	RoomFrame::Frames
+	room_frames(const vr::DriverPose_t &newPose) const;
+
 	//! Pass a pose on to the estimation.
 	void
-	feed_estimation(const vr::DriverPose_t &newPose) const;
+	feed_estimation(const vr::DriverPose_t &newPose, const RoomFrame::Frames &frames) const;
 
 	//! Bring the history in line with the hold mode while the device is dark.
 	void

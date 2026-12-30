@@ -118,6 +118,20 @@
 		]
 	},
 
+	"system_set_room_leveling": {
+		"in": [
+			{"name": "enabled", "type": "uint32_t"}
+		]
+	},
+
+	"system_get_room_leveling": {
+		"out": [
+			{"name": "enabled", "type": "uint32_t"},
+			{"name": "state", "type": "uint32_t"},
+			{"name": "lean_deg", "type": "float"}
+		]
+	},
+
 	"system_devices_get_list": {
 		"out": [
 			{"name": "device_list", "type": "struct ipc_device_list"}

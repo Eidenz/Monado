@@ -40,6 +40,7 @@ typedef enum op_mode
 	MODE_HOLD_POSE,
 	MODE_TRACKER_ESTIMATION,
 	MODE_TRACKER_RECORDING,
+	MODE_ROOM_LEVELING,
 } op_mode_t;
 
 
@@ -318,6 +319,32 @@ tracker_recording(struct ipc_connection *ipc_c, const char *value)
 }
 
 int
+room_leveling(struct ipc_connection *ipc_c, const char *value)
+{
+	uint32_t on = 0;
+	if (value != NULL) {
+		if (!parse_switch(value, &on)) {
+			return 1;
+		}
+		if (ipc_call_system_set_room_leveling(ipc_c, on) != XRT_SUCCESS) {
+			PE("Failed to set room leveling.\n");
+			return 1;
+		}
+	}
+	uint32_t state = 0;
+	float lean_deg = 0;
+	if (ipc_call_system_get_room_leveling(ipc_c, &on, &state, &lean_deg) != XRT_SUCCESS) {
+		PE("Failed to get room leveling.\n");
+		return 1;
+	}
+	P("Room leveling is %s.\n", on ? "on" : "off");
+	if (on && value == NULL) {
+		P("\t%s, corrected by %.1f degrees\n", state == 2 ? "level" : "measuring", lean_deg);
+	}
+	return 0;
+}
+
+int
 recenter_local_spaces(struct ipc_connection *ipc_c)
 {
 	xrt_result_t r;
@@ -437,6 +464,7 @@ enum LongOptions
 	OPTION_HOLD_POSE,
 	OPTION_TRACKER_ESTIMATION,
 	OPTION_TRACKER_RECORDING,
+	OPTION_ROOM_LEVELING,
 };
 
 int
@@ -462,6 +490,7 @@ main(int argc, char *argv[])
 	    {"hold-pose", optional_argument, NULL, OPTION_HOLD_POSE},
 	    {"tracker-estimation", optional_argument, NULL, OPTION_TRACKER_ESTIMATION},
 	    {"tracker-recording", optional_argument, NULL, OPTION_TRACKER_RECORDING},
+	    {"room-leveling", optional_argument, NULL, OPTION_ROOM_LEVELING},
 	    {NULL, 0, NULL, 0},
 	};
 
@@ -522,6 +551,11 @@ main(int argc, char *argv[])
 			op_mode = MODE_TRACKER_RECORDING;
 			break;
 		}
+		case OPTION_ROOM_LEVELING: {
+			tracker_switch = optarg;
+			op_mode = MODE_ROOM_LEVELING;
+			break;
+		}
 		case '?':
 			if (optopt == 's') {
 				PE("Option -s requires an id to set.\n");
@@ -542,6 +576,8 @@ main(int argc, char *argv[])
 				PE("    --tracker-estimation[=on|off]: Whether body trackers are estimated while no base "
 				   "station sees them (no value: print the status)\n");
 				PE("    --tracker-recording[=on|off]: Record what the trackers report to a file\n");
+				PE("    --room-leveling[=on|off]: Whether the room is kept level by motion sensors "
+				   "(no value: print the status)\n");
 			} else {
 				PE("Option `\\x%x' unknown.\n", optopt);
 			}
@@ -590,6 +626,7 @@ main(int argc, char *argv[])
 	case MODE_HOLD_POSE: exit(hold_pose_when_off(&ipc_c, hold_pose)); break;
 	case MODE_TRACKER_ESTIMATION: exit(tracker_estimation(&ipc_c, tracker_switch)); break;
 	case MODE_TRACKER_RECORDING: exit(tracker_recording(&ipc_c, tracker_switch)); break;
+	case MODE_ROOM_LEVELING: exit(room_leveling(&ipc_c, tracker_switch)); break;
 	default: P("Unrecognised operation mode.\n"); exit(1);
 	}
 

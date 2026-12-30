@@ -658,6 +658,8 @@ if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)
 		steamvr_lh/device.cpp
 		steamvr_lh/body_estimation.cpp
 		steamvr_lh/body_estimation.hpp
+		steamvr_lh/room_level.cpp
+		steamvr_lh/room_level.hpp
 		steamvr_lh/interfaces/driver_manager.cpp
 		steamvr_lh/interfaces/iobuffer.cpp
 		steamvr_lh/interfaces/resources.cpp

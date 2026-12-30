@@ -10,10 +10,12 @@
 #include "device.hpp"
 
 #include "body_estimation.hpp"
+#include "room_level.hpp"
 
 #include "os/os_time.h"
 
 #include "util/u_debug.h"
+#include "util/u_room_level.h"
 #include "util/u_tracker_estimation.h"
 
 #include <chrono>
@@ -66,11 +68,7 @@ recording_dir()
 	if (const char *dir = debug_get_option_recording_dir(); dir != nullptr && dir[0] != '\0') {
 		return dir;
 	}
-	if (const char *state = std::getenv("XDG_STATE_HOME"); state != nullptr && state[0] == '/') {
-		return std::filesystem::path(state) / "monado" / "tracker-recordings";
-	}
-	const char *home = std::getenv("HOME");
-	return std::filesystem::path(home != nullptr ? home : "/tmp") / ".local/state/monado/tracker-recordings";
+	return lighthouse_state_dir() / "tracker-recordings";
 }
 
 const char *
@@ -136,6 +134,27 @@ BodyEstimation::room_changed()
 {
 	std::lock_guard lk(queue_mutex);
 	room_queue = true;
+}
+
+void
+BodyEstimation::driver_said(const char *text)
+{
+	const std::string_view t = text != nullptr ? text : "";
+	bool about_room = false;
+	for (const std::string_view word :
+	     {"tilt", "universe", "BOOTSTRAPPED", "Moving base", "RELATIONSHIP", "to global"}) {
+		about_room = about_room || t.find(word) != std::string_view::npos;
+	}
+	if (!about_room) {
+		return;
+	}
+	std::lock_guard lk(queue_mutex);
+	said.emplace_back(os_monotonic_get_ns(), std::string(t.substr(0, 300)));
+	said_new++;
+	if (said.size() > 300) {
+		said.pop_front();
+	}
+	said_new = std::min(said_new, said.size());
 }
 
 vr::IOBufferHandle_t
@@ -275,6 +294,9 @@ BodyEstimation::run()
 			if (estimator) {
 				estimator->room_changed();
 			}
+			if (level) {
+				level->clear();
+			}
 		}
 
 		// In the order things arrived.
@@ -288,6 +310,9 @@ BodyEstimation::run()
 				if (estimator) {
 					estimator->on_imu(imus[i]);
 				}
+				if (level) {
+					level->on_imu(imus[i]);
+				}
 				i++;
 			} else {
 				if (recording) {
@@ -295,6 +320,9 @@ BodyEstimation::run()
 				}
 				if (estimator) {
 					estimator->on_pose(poses[p]);
+				}
+				if (level) {
+					level->on_pose(poses[p]);
 				}
 				p++;
 			}
@@ -306,6 +334,12 @@ BodyEstimation::run()
 			estimator->tick(now);
 			hand_out(now);
 			log_status(now);
+		}
+		if (level) {
+			keep_level(now);
+		}
+		if (recording) {
+			record_room(now);
 		}
 	}
 
@@ -349,7 +383,80 @@ BodyEstimation::follow_switches(int64_t now_ns)
 		recording = false;
 		BODY_INFO("Tracker recording: saved %s", recorder.path().c_str());
 	}
-	is_active = estimator != nullptr || recording;
+
+	const bool want_level = u_room_level_get_enabled();
+	if (want_level != (level != nullptr)) {
+		if (Device::set_leveling(want_level) && estimator) {
+			estimator->room_changed();
+		}
+		if (want_level) {
+			level = std::make_unique<LevelSensor>(LevelConfig{});
+			for (int i = 0; i < kMaxDevices; i++) {
+				level->set_device(i, known[size_t(i)].kind);
+			}
+			next_refresh_ns = 0;
+			was_level = false;
+			u_room_level_set_state(U_ROOM_LEVEL_MEASURING, 0);
+		} else {
+			level.reset();
+			u_room_level_set_state(U_ROOM_LEVEL_OFF, 0);
+		}
+		BODY_INFO("Room level: %s", want_level ? "on" : "off");
+		if (const auto status = Device::advance_level(double(now_ns) * 1e-9, {}, {});
+		    status.save && !save_room_level(*status.save)) {
+			BODY_WARN("Room level: can't save it for the next time");
+		}
+	}
+	is_active = estimator != nullptr || recording || level != nullptr;
+}
+
+void
+BodyEstimation::keep_level(int64_t now_ns)
+{
+	level->tick(now_ns);
+	const Device::LevelStatus status = Device::advance_level(double(now_ns) * 1e-9, level->up(), level->up_here());
+	u_room_level_set_state(status.level ? U_ROOM_LEVEL_LEVEL : U_ROOM_LEVEL_MEASURING, float(status.lean_deg));
+
+	char text[160];
+	auto say = [&] {
+		BODY_INFO("%s", text);
+		if (recording) {
+			recorder.add_mark(now_ns, text);
+		}
+	};
+	if (status.level && !was_level) {
+		std::snprintf(text, sizeof(text), "Room level: leaned over by %.1f degrees, corrected (%s)",
+		              status.lean_deg, level->up() ? "measured" : "from last time");
+		say();
+	}
+	was_level = status.level;
+	if (status.relevels != last_relevels) {
+		last_relevels = status.relevels;
+		std::snprintf(text, sizeof(text), "Room level: the driver changed its mind about what is up, ignored");
+		say();
+	}
+	if (status.save && !save_room_level(*status.save)) {
+		BODY_WARN("Room level: can't save it for the next time");
+	}
+}
+
+void
+BodyEstimation::record_room(int64_t now_ns)
+{
+	for (int i = 0; i < kMaxDevices; i++) {
+		RecordedBase &last = recorded_bases[size_t(i)];
+		Quat q;
+		Vec3 p;
+		if (Device::room_base(i, q, p) && (!last.known || q.coeffs() != last.q.coeffs() || p != last.p)) {
+			last = {true, q, p};
+			recorder.add_base(now_ns, i, q, p);
+		}
+	}
+	std::lock_guard lk(queue_mutex);
+	for (size_t i = said.size() - said_new; i < said.size(); i++) {
+		recorder.add_mark(said[i].first, "driver: " + said[i].second);
+	}
+	said_new = 0;
 }
 
 void
@@ -381,6 +488,11 @@ BodyEstimation::begin_recording(int64_t now_ns)
 	recording = true;
 	known.fill({}); // Introduce every device to the new file.
 	next_refresh_ns = 0;
+	recorded_bases.fill({});
+	{
+		std::lock_guard lk(queue_mutex);
+		said_new = said.size();
+	}
 	recorder.add_mark(now_ns, enabled ? "estimation on" : "estimation off");
 	BODY_INFO("Tracker recording: writing %s", path.c_str());
 }
@@ -413,6 +525,9 @@ BodyEstimation::refresh_devices(int64_t now_ns)
 			if (estimator) {
 				estimator->set_device(i, kind);
 			}
+			if (level) {
+				level->set_device(i, kind);
+			}
 			if (recording && dev != nullptr) {
 				RecordDevice r = {};
 				r.kind = uint32_t(kind);
@@ -444,7 +559,7 @@ BodyEstimation::refresh_devices(int64_t now_ns)
 	for (size_t c = 0; c < channel_count.load(); c++) {
 		int found = -1;
 		for (int i = 0; i < kMaxDevices; i++) {
-			if (known[size_t(i)].kind == Kind::TRACKER && serials[size_t(i)] == channels[c].serial) {
+			if (known[size_t(i)].kind != Kind::NONE && serials[size_t(i)] == channels[c].serial) {
 				found = i;
 			}
 		}

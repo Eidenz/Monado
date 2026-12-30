@@ -25,6 +25,7 @@
 #include "util/u_hand_tracking.h"
 #include "util/u_logging.h"
 #include "util/u_json.hpp"
+#include "util/u_room_level.h"
 #include "util/u_stage_bounds.h"
 
 #include "util/u_time.h"
@@ -40,6 +41,7 @@
 #include "openvr_driver.h"
 
 #include "device.hpp"
+#include "room_level.hpp"
 
 #include <cmath>
 #include <functional>
@@ -1290,6 +1292,27 @@ copy_pose(const vr::HmdQuaternion_t &orientation, const double (&position)[3])
 } // namespace
 
 namespace {
+xrt_pose
+to_xrt(const xrt::auxiliary::fbt::Quat &q, const xrt::auxiliary::fbt::Vec3 &p)
+{
+	return {
+	    .orientation = {float(q.x()), float(q.y()), float(q.z()), float(q.w())},
+	    .position = {float(p.x()), float(p.y()), float(p.z())},
+	};
+}
+
+xrt::auxiliary::fbt::Quat
+to_quat(const xrt_quat &q)
+{
+	return {q.w, q.x, q.y, q.z};
+}
+
+xrt::auxiliary::fbt::Vec3
+to_vec(const xrt_vec3 &v)
+{
+	return {v.x, v.y, v.z};
+}
+
 /*
  * SteamVR's room setup: chaperone_info.vrchap holds a standing pose per
  * tracking universe (and the play area: the walls drawn, and the rectangle
@@ -1321,6 +1344,7 @@ modified_time(const std::string &path)
 
 struct RoomSetup
 {
+	std::string universe;
 	xrt_pose standing;
 	//! Width along X and depth along Z, centred on the standing origin.
 	std::optional<xrt_vec2> play_area;
@@ -1436,7 +1460,7 @@ load_chaperone(const ChaperoneFiles &files, u_logging_level failure_level)
 	    translation_arr[2].asDouble(),
 	});
 	math_quat_rotate_vec3(&pose.orientation, &pose.position, &pose.position);
-	return RoomSetup{pose, play_area_of(info)};
+	return RoomSetup{info["universeID"].asString(), pose, play_area_of(info)};
 }
 
 //! Tell apps about the play area (logged when it changes).
@@ -1468,11 +1492,17 @@ Device::init_chaperone(const std::string &steam_install)
 	chaperone_files.chap_time = modified_time(chaperone_files.chap_path);
 	chaperone_files.watching = true;
 
+	const xrt::auxiliary::fbt::SavedLevel level = load_room_level();
+	u_room_level_restore(level.enabled);
+	room_frame.load(level);
 	if (auto room = load_chaperone(chaperone_files, U_LOGGING_ERROR)) {
 		chaperone = room->standing;
+		room_frame.set_room(room->universe, to_quat(chaperone.orientation), to_vec(chaperone.position), false);
 		publish_play_area(room->play_area, chaperone_files.log_level);
 		DEV_INFO("Initialized chaperone data.");
 	}
+	// Before the first pose, so that nobody gets to see it any other way.
+	room_frame.set_enabled(u_room_level_get_enabled());
 }
 
 bool
@@ -1509,6 +1539,7 @@ Device::poll_chaperone()
 	const bool changed = std::memcmp(&chaperone, &room->standing, sizeof(xrt_pose)) != 0;
 	chaperone = room->standing;
 	if (changed) {
+		room_frame.set_room(room->universe, to_quat(chaperone.orientation), to_vec(chaperone.position), true);
 		U_LOG_IFL_I(files.log_level, "Room setup changed on disk, play space updated.");
 	}
 	return changed;
@@ -1537,8 +1568,9 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	tracking.store(valid && newPose.result == vr::TrackingResult_Running_OK, std::memory_order_relaxed);
 	pose_valid.store(valid, std::memory_order_relaxed);
 
+	const RoomFrame::Frames frames = room_frames(newPose);
 	if (ctx->body.active()) {
-		feed_estimation(newPose);
+		feed_estimation(newPose, frames);
 	}
 	// Disconnected ones as well, the body in front of it blocks the radio too.
 	if (estimated.load(std::memory_order_relaxed)) {
@@ -1618,11 +1650,7 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	math_quat_rotate_vec3(&world.orientation, &relation.angular_velocity, &relation.angular_velocity);
 
 	// apply chaperone transform
-	xrt_pose room;
-	{
-		std::lock_guard lk(chaperone_mutex);
-		room = chaperone;
-	}
+	const xrt_pose room = to_xrt(frames.q, frames.p);
 	math_pose_transform(&room, &relation.pose, &relation.pose);
 	math_quat_rotate_vec3(&room.orientation, &relation.linear_velocity, &relation.linear_velocity);
 	math_quat_rotate_vec3(&room.orientation, &relation.angular_velocity, &relation.angular_velocity);
@@ -1718,8 +1746,51 @@ Device::apply_easing(xrt_space_relation &relation, int64_t ts) const
 	relation.linear_velocity = {float(v.x()), float(v.y()), float(v.z())};
 }
 
+Device::RoomFrame::Frames
+Device::room_frames(const vr::DriverPose_t &newPose) const
+{
+	using namespace xrt::auxiliary::fbt;
+	const vr::HmdQuaternion_t &r = newPose.qWorldFromDriverRotation;
+	const Quat q(r.w, r.x, r.y, r.z);
+	const Vec3 p(newPose.vecWorldFromDriverTranslation[0], newPose.vecWorldFromDriverTranslation[1],
+	             newPose.vecWorldFromDriverTranslation[2]);
+	const int dev = int(container_handle);
+
+	std::lock_guard lk(chaperone_mutex);
+	if (!newPose.poseIsValid || !newPose.deviceIsConnected || !(std::abs(q.norm() - 1) < 0.01) || !p.allFinite()) {
+		return room_frame.current(dev);
+	}
+	return room_frame.follow(dev, q.normalized(), p, double(os_monotonic_get_ns()) * 1e-9);
+}
+
+bool
+Device::set_leveling(bool enabled)
+{
+	std::lock_guard lk(chaperone_mutex);
+	return room_frame.set_enabled(enabled);
+}
+
+Device::LevelStatus
+Device::advance_level(double now, const LevelUp &up, const LevelUp &here)
+{
+	std::lock_guard lk(chaperone_mutex);
+	room_frame.advance(now, up, here);
+	LevelStatus status = {room_frame.level(), room_frame.lean_deg(), room_frame.relevels(), {}};
+	if (room_frame.take_changed()) {
+		status.save = room_frame.saved();
+	}
+	return status;
+}
+
+bool
+Device::room_base(int dev, xrt::auxiliary::fbt::Quat &out_q, xrt::auxiliary::fbt::Vec3 &out_p)
+{
+	std::lock_guard lk(chaperone_mutex);
+	return room_frame.base(dev, out_q, out_p);
+}
+
 void
-Device::feed_estimation(const vr::DriverPose_t &newPose) const
+Device::feed_estimation(const vr::DriverPose_t &newPose, const RoomFrame::Frames &frames) const
 {
 	using namespace xrt::auxiliary::fbt;
 
@@ -1739,11 +1810,7 @@ Device::feed_estimation(const vr::DriverPose_t &newPose) const
 	}
 
 	// The sensor's own pose, without the offset to the device's origin.
-	xrt_pose room;
-	{
-		std::lock_guard lk(chaperone_mutex);
-		room = chaperone;
-	}
+	const xrt_pose room = to_xrt(frames.steady_q, frames.steady_p);
 	const xrt_pose world = copy_pose(newPose.qWorldFromDriverRotation, newPose.vecWorldFromDriverTranslation);
 	const xrt_pose raw = copy_pose(newPose.qRotation, newPose.vecPosition);
 	xrt_pose base;
@@ -1783,12 +1850,19 @@ Device::push_estimate(const xrt::auxiliary::fbt::Estimate &est)
 	// Apps get told it is tracked. VRChat for one doesn't use the position
 	// otherwise. Who wants to know better can ask u_tracker_estimation_get_state().
 	relation.relation_flags = XRT_SPACE_RELATION_BITMASK_ALL;
-	const xrt_pose sensor = {
-	    .orientation = {float(est.q.x()), float(est.q.y()), float(est.q.z()), float(est.q.w())},
-	    .position = {float(est.p.x()), float(est.p.y()), float(est.p.z())},
-	};
-	relation.linear_velocity = {float(est.v.x()), float(est.v.y()), float(est.v.z())};
-	relation.angular_velocity = {float(est.w.x()), float(est.w.y()), float(est.w.z())};
+	xrt::auxiliary::fbt::Quat q = est.q;
+	xrt::auxiliary::fbt::Vec3 p = est.p;
+	xrt::auxiliary::fbt::Quat turn;
+	{
+		std::lock_guard lk(chaperone_mutex);
+		room_frame.steady_to_shown(q, p);
+		turn = room_frame.steady_turn();
+	}
+	const xrt::auxiliary::fbt::Vec3 v = turn * est.v;
+	const xrt::auxiliary::fbt::Vec3 w = turn * est.w;
+	const xrt_pose sensor = to_xrt(q, p);
+	relation.linear_velocity = {float(v.x()), float(v.y()), float(v.z())};
+	relation.angular_velocity = {float(w.x()), float(w.y()), float(w.z())};
 
 	std::lock_guard lk(dark_mutex);
 	xrt_vec3 arm;
@@ -1821,10 +1895,17 @@ Device::push_estimate(const xrt::auxiliary::fbt::Estimate &est)
 }
 
 void
-Device::end_estimate(const xrt::auxiliary::fbt::Handover &handover)
+Device::end_estimate(const xrt::auxiliary::fbt::Handover &steady)
 {
 	if (!estimated.load(std::memory_order_relaxed)) {
 		return;
+	}
+	xrt::auxiliary::fbt::Handover handover = steady;
+	{
+		std::lock_guard lk(chaperone_mutex);
+		const xrt::auxiliary::fbt::Quat turn = room_frame.steady_turn();
+		handover.dp = turn * steady.dp;
+		handover.dq = turn * steady.dq * turn.conjugate();
 	}
 	std::lock_guard lk(dark_mutex);
 	xrt::auxiliary::fbt::Vec3 left = xrt::auxiliary::fbt::Vec3::Zero();

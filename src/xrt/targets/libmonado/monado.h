@@ -573,6 +573,50 @@ mnd_result_t
 mnd_root_get_tracker_recording(mnd_root_t *root, bool *out_recording);
 
 /*!
+ * How far the room leveling got.
+ */
+typedef enum mnd_room_level_state
+{
+	//! Leveling is off, or the tracking system in use doesn't need it.
+	MND_ROOM_LEVEL_STATE_OFF = 0,
+	//! Still working out which way is up, which takes some moving around.
+	MND_ROOM_LEVEL_STATE_MEASURING = 1,
+	//! The room is level.
+	MND_ROOM_LEVEL_STATE_LEVEL = 2,
+} mnd_room_level_state_t;
+
+/*!
+ * Choose whether the room is kept level by the motion sensors of the devices in
+ * it, instead of going by what the tracking system says is up (one of the base
+ * stations, for lighthouse tracking). Off by default, applies to every client
+ * and is remembered by the service.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root    The libmonado state.
+ * @param enabled True to keep the room level.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_set_room_leveling(mnd_root_t *root, bool enabled);
+
+/*!
+ * Get whether the room is kept level, see @ref mnd_root_set_room_leveling.
+ *
+ * Supported in version 1.12 and above.
+ *
+ * @param root              The libmonado state.
+ * @param[out] out_enabled  Whether the room is kept level.
+ * @param[out] out_state    How far it got.
+ * @param[out] out_lean_deg How far the room would lean without it, in degrees.
+ *
+ * @return MND_SUCCESS on success
+ */
+mnd_result_t
+mnd_root_get_room_leveling(mnd_root_t *root, bool *out_enabled, mnd_room_level_state_t *out_state, float *out_lean_deg);
+
+/*!
  * Get the number of devices
  *
  * @param root                  The libmonado state.
