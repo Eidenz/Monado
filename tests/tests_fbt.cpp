@@ -615,6 +615,40 @@ TEST_CASE("fbt memory of a tracker worn somewhere else")
 	CHECK(s.error(HIP) < 0.12);
 }
 
+TEST_CASE("fbt goes by today rather than by memory")
+{
+	// Sitting there like always, but with a foot somewhere else than usual.
+	auto sitting = [](int i, float foot) {
+		Snapshot s;
+		s.t = 100 + i;
+		s.mask = (1u << kHmd) | (1u << HIP) | (1u << LEFT);
+		const auto wobble = [i](int k) { return 0.02f * std::sin(0.7f * float(i) * float(k)); };
+		s.q[kHmd] = turn(wobble(1), Vec3::UnitY()).cast<float>();
+		s.p[kHmd] = Eigen::Vector3f(wobble(2), 0.95f + wobble(3), 0);
+		s.q[HIP].setIdentity();
+		s.p[HIP] = Eigen::Vector3f(wobble(4), 0.5f, 0.1f);
+		s.q[LEFT].setIdentity();
+		s.p[LEFT] = Eigen::Vector3f(foot, 0.05f, -0.4f);
+		return s;
+	};
+	std::vector<Snapshot> before;
+	for (int i = 0; i < 2000; i++) {
+		before.push_back(sitting(i, -0.15f));
+	}
+	SampleStore store{ModelConfig{}};
+	store.set_memory(before);
+	const Snapshot now = sitting(500, 0.15f);
+	const DeviceMask refs = 1u << HIP;
+	CHECK(std::abs(store.fit(LEFT, refs, false, HIP, 200)->predict(now, Quat::Identity(), nullptr).x() + 0.15) <
+	      0.03);
+	for (int i = 0; i < 20; i++) {
+		store.add(sitting(i, 0.15f));
+	}
+	const auto model = store.fit(LEFT, refs, false, HIP, 200);
+	REQUIRE(model != nullptr);
+	CHECK(std::abs(model->predict(now, Quat::Identity(), nullptr).x() - 0.15) < 0.03);
+}
+
 TEST_CASE("fbt keeps the memory in a file")
 {
 	const std::string path = (std::filesystem::temp_directory_path() / "tests_fbt_memory.bin").string();

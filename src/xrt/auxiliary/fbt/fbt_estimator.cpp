@@ -291,8 +291,9 @@ Estimator::check_worn(const Snapshot &s)
 			}
 		}
 		const Vec3 p = x.p[size_t(i)].cast<double>();
-		return m == nullptr ? -1.0
-		                    : std::min((m->predict(x, x.q[size_t(i)].cast<double>(), nullptr) - p).norm(), 1.0);
+		return m == nullptr
+		           ? -1.0
+		           : std::min((m->predict_by_memory(x, x.q[size_t(i)].cast<double>()) - p).norm(), 1.0);
 	};
 	bool open = false;
 	for (int a = 1; a < kMaxDevices; a++) {
@@ -790,7 +791,11 @@ Estimator::learn(double now)
 		const double e = (m->predict(s, s.q[size_t(i)].cast<double>(), &sigma) - p).norm();
 		if (d.from_memory) {
 			d.memory_checked++;
-			d.memory_error += (e - d.memory_error) / d.memory_checked;
+			if (d.memory_checked <= config.memory_judge_s * config.learn_hz) {
+				// Later on, the rest of it has got used to today as well.
+				const double off = (m->predict_by_memory(s, s.q[size_t(i)].cast<double>()) - p).norm();
+				d.memory_error += (off - d.memory_error) / d.memory_checked;
+			}
 			if (!worn_open && d.memory_checked >= config.memory_check_s * config.learn_hz &&
 			    d.memory_error > config.memory_off) {
 				// Worn differently today.

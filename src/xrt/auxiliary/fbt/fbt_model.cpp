@@ -44,11 +44,14 @@ heading_of(const Mat3 &r)
 
 namespace {
 
-struct Pose
-{
-	Mat3 r;
-	Vec3 p;
-};
+	//! Time of samples from earlier sessions.
+	constexpr double kEarlier = -1e9;
+
+	struct Pose
+	{
+		Mat3 r;
+		Vec3 p;
+	};
 
 Pose
 pose_of(const Snapshot &s, int dev)
@@ -166,19 +169,31 @@ FittedModel::moment(const Snapshot &snap, const Mat3 &heading, const Mat3 *own) 
 }
 
 void
-FittedModel::recall(const Eigen::VectorXf &now, Eigen::VectorXd &out) const
+FittedModel::recall(const Eigen::VectorXf &now, bool only_memory, Eigen::VectorXd &out) const
 {
-	out = Eigen::VectorXd::Zero(missed.rows());
-	double sum = 0;
-	for (long i = 0; i < moments.cols(); i++) {
-		const float d = (moments.col(i) - now).squaredNorm();
-		if (d < 18) {
-			const double k = std::exp(-0.5 * double(d));
-			sum += k;
-			out += k * missed.col(i).cast<double>();
+	auto add = [&](long from, long to, Eigen::VectorXd &sum) {
+		double total = 0;
+		for (long i = from; i < to; i++) {
+			const float d = (moments.col(i) - now).squaredNorm();
+			if (d < 18) {
+				const double k = std::exp(-0.5 * double(d));
+				total += k;
+				sum += k * missed.col(i).cast<double>();
+			}
 		}
+		return total;
+	};
+	// Earlier sessions only have a say as far as this one doesn't know better:
+	// however many of them there are, they don't count more than a few of today's.
+	out = Eigen::VectorXd::Zero(missed.rows());
+	const double before = add(0, first_new, out);
+	if (only_memory) {
+		out /= before + config.similar_half;
+		return;
 	}
-	out /= sum + config.similar_half;
+	out *= config.similar_half / (before + config.similar_half);
+	const double today = add(first_new, moments.cols(), out);
+	out /= today + config.similar_half;
 }
 
 double
@@ -198,6 +213,18 @@ FittedModel::familiar(const Snapshot &snap) const
 
 Vec3
 FittedModel::predict(const Snapshot &snap, const Quat &q, double *out_sigma, Quat *out_q) const
+{
+	return predict(snap, q, false, out_sigma, out_q);
+}
+
+Vec3
+FittedModel::predict_by_memory(const Snapshot &snap, const Quat &q) const
+{
+	return predict(snap, q, true, nullptr, nullptr);
+}
+
+Vec3
+FittedModel::predict(const Snapshot &snap, const Quat &q, bool only_memory, double *out_sigma, Quat *out_q) const
 {
 	const Pose hmd = pose_of(snap, kHmd);
 	std::vector<Pose> refs_now;
@@ -222,7 +249,7 @@ FittedModel::predict(const Snapshot &snap, const Quat &q, double *out_sigma, Qua
 	const double leverage = std::max(0.0, z.dot(inverse * z));
 	Eigen::VectorXd similar = Eigen::VectorXd::Zero(correction.cols());
 	if (moments.cols() > 0) {
-		recall(moment(snap, heading, rt), similar);
+		recall(moment(snap, heading, rt), only_memory, similar);
 	}
 	const Vec3 corr = heading * (correction.leftCols<3>().transpose() * z);
 
@@ -314,7 +341,7 @@ void
 SampleStore::set_memory(std::vector<Snapshot> list)
 {
 	for (Snapshot &s : list) {
-		s.t = -1e9;
+		s.t = kEarlier;
 	}
 	std::lock_guard lk(mutex);
 	memory = std::move(list);
@@ -563,6 +590,7 @@ SampleStore::fit(int target, DeviceMask refs, bool blind, int hip, double now)
 				    (y.row(i) - z.row(i) * m->correction).tail(6).transpose().cast<float>();
 			}
 		}
+		m->first_new = std::count_if(use.begin(), use.end(), [](const Snapshot &s) { return s.t <= kEarlier; });
 		m->moments = std::move(moments);
 		m->missed = std::move(missed);
 	}

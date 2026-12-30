@@ -101,6 +101,10 @@ public:
 	Vec3
 	predict(const Snapshot &snap, const Quat &q, double *out_sigma, Quat *out_q = nullptr) const;
 
+	//! Same by earlier sessions, without putting it right by what was seen in this one.
+	Vec3
+	predict_by_memory(const Snapshot &snap, const Quat &q) const;
+
 	//! How many moments like this it was made from, going by everything but the tracker itself.
 	double
 	familiar(const Snapshot &snap) const;
@@ -116,13 +120,16 @@ private:
 	//! What is compared to find similar moments, one per row.
 	Eigen::MatrixXf moments;
 	Eigen::MatrixXf missed; //!< By how much, same as the correction.
+	long first_new{0};      //!< Those before are from earlier sessions.
 	ModelConfig config;
 
 	Eigen::VectorXf
 	moment(const Snapshot &snap, const Mat3 &heading, const Mat3 *own) const;
 	//! @param out  What to add to the correction.
 	void
-	recall(const Eigen::VectorXf &now, Eigen::VectorXd &out) const;
+	recall(const Eigen::VectorXf &now, bool only_memory, Eigen::VectorXd &out) const;
+	Vec3
+	predict(const Snapshot &snap, const Quat &q, bool only_memory, double *out_sigma, Quat *out_q) const;
 };
 
 /*!

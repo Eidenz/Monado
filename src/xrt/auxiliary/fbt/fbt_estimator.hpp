@@ -78,6 +78,7 @@ struct Config
 
 	//! Memory of a tracker that is off by more than this isn't about how it is worn now, meters.
 	double memory_off{0.30};
+	double memory_judge_s{5}; //!< In the first seconds, that is.
 	//! Seconds to look before relying on it,
 	double memory_check_s{2};
 	//! and to find out whether two of them were worn the other way round.
