@@ -794,7 +794,14 @@ do_level(const std::string &path)
 			std::printf("       -           ");
 		}
 	};
-	std::printf("Up, degrees off along x and z\n   time             all              lately");
+	auto print_head = [](const std::optional<Vec3> &up) {
+		if (up) {
+			std::printf("  %5.2f %5.2f", up->x() / up->y() * 180 / M_PI, up->z() / up->y() * 180 / M_PI);
+		} else {
+			std::printf("       -     ");
+		}
+	};
+	std::printf("Up, degrees off along x and z\n   time             all              lately       headset now");
 	for (size_t i = 1; i < runs.size(); i++) {
 		std::printf("  %18s", runs[i].name.c_str());
 	}
@@ -820,6 +827,7 @@ do_level(const std::string &path)
 				std::printf("%7.1f", t);
 				print(runs[0].sensor.up());
 				print(runs[0].sensor.up_here());
+				print_head(runs[0].sensor.up_head());
 				for (size_t i = 1; i < runs.size(); i++) {
 					print(runs[i].sensor.up());
 				}

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "fbt_head.hpp"
 #include "fbt_ins.hpp"
 #include "fbt_types.hpp"
 
@@ -41,6 +42,8 @@ struct LevelConfig
 	double known_deg{0.5}; //!< Good enough to go by.
 	double floor_deg{0.1}; //!< It never gets better than this.
 	double max_lean_deg{10};
+	HeadLevelConfig head;
+	double head_save_s{60}; //!< What was learned about its sensor in this time is worth keeping.
 };
 
 /*!
@@ -49,7 +52,7 @@ struct LevelConfig
 class LevelSensor
 {
 public:
-	explicit LevelSensor(const LevelConfig &config) : config(config), tuner(config.tuning) {}
+	explicit LevelSensor(const LevelConfig &config) : config(config), tuner(config.tuning), head(config.head) {}
 
 	void
 	set_device(int dev, Kind kind);
@@ -81,6 +84,21 @@ public:
 	{
 		return recent;
 	}
+	//! For the headset alone, right now: it depends on which stations see it.
+	const std::optional<Vec3> &
+	up_head() const
+	{
+		return head.up();
+	}
+	//! What is known about the headset's sensor, once that is worth keeping.
+	std::optional<HeadSensor>
+	head_sensor() const;
+	//! Gets smaller as more is learned about it.
+	double
+	head_unsure() const;
+	//! Same from last time, so that it doesn't have to start over. Call after @ref set_device.
+	void
+	restore_head(const HeadSensor &sensor);
 	//! How many devices have a say.
 	int
 	sources() const;
@@ -101,8 +119,11 @@ private:
 
 	LevelConfig config;
 	SensorTuner tuner;
+	HeadLevel head;
+	double head_known_s{0}; //!< For how long.
 	std::array<Device, kMaxDevices> devices;
 	double first{0};
+	double last_tick{0};
 	double next_tune{0};
 	std::optional<Up> overall;
 	std::optional<Up> recent;
@@ -127,6 +148,7 @@ struct SavedLevel
 	//! Middle of the play space, from the reference station, in a level room.
 	std::optional<Vec3> centre;
 	std::vector<StationUp> stations;
+	std::optional<HeadSensor> head;
 };
 
 struct RoomFrameConfig
@@ -143,6 +165,10 @@ struct RoomFrameConfig
 	double follow_s{2.0}; //!< All devices hear about a new level within this time.
 	//! The driver doesn't bother with less than a degree.
 	double relevel_deg{0.5};
+
+	double head_blend_s{4};  //!< For the headset's own level to come and go.
+	double head_deg_s{5};    //!< It never turns faster than this.
+	double head_max_deg{10}; //!< Further off is a mistake.
 };
 
 /*!
@@ -219,9 +245,30 @@ public:
 	 *
 	 * @param up    In the steady space, if known.
 	 * @param here  Same, around the user.
+	 * @param head  Same, for how the headset's poses are right now.
 	 */
 	void
-	advance(double now, const std::optional<LevelSensor::Up> &up, const std::optional<LevelSensor::Up> &here);
+	advance(double now,
+	        const std::optional<LevelSensor::Up> &up,
+	        const std::optional<LevelSensor::Up> &here,
+	        const std::optional<Vec3> &head = std::nullopt);
+
+	/*!
+	 * What it takes to hold the headset straight in the room we show, on top of
+	 * everything else. Its place stays the same.
+	 */
+	const Quat &
+	head_turn() const
+	{
+		return head_q;
+	}
+
+	void
+	set_head_sensor(const HeadSensor &sensor)
+	{
+		store.head = sensor;
+		changed = true;
+	}
 
 	//! From the steady space, with the room setup, to what is shown.
 	void
@@ -263,6 +310,8 @@ private:
 	reset();
 	void
 	remember(double now, const Vec3 &measured);
+	void
+	straighten_head(double dt, const std::optional<Vec3> &head);
 
 	RoomFrameConfig config;
 	SavedLevel store;
@@ -291,6 +340,9 @@ private:
 	double here_since{0};
 	double last_advance{0};
 	bool remembered{false};
+	Vec3 head_off{Vec3::Zero()}; //!< Rotation vector, before blending.
+	double head_share{0};
+	Quat head_q{Quat::Identity()};
 };
 
 } // namespace xrt::auxiliary::fbt

@@ -224,6 +224,15 @@ Recorder::add_base(int64_t arrival_ns, int dev, const Quat &q, const Vec3 &p)
 	push(RecordType::BASE, arrival_ns, dev, &r, sizeof(r));
 }
 
+void
+Recorder::add_shown(int64_t arrival_ns, const Quat &q, const Vec3 &p, const Quat &head)
+{
+	const RecordShown r = {{float(q.x()), float(q.y()), float(q.z()), float(q.w())},
+	                       {float(p.x()), float(p.y()), float(p.z())},
+	                       {float(head.x()), float(head.y()), float(head.z()), float(head.w())}};
+	push(RecordType::SHOWN, arrival_ns, 0, &r, sizeof(r));
+}
+
 bool
 read_recording(const std::string &path, const std::function<void(const Record &)> &on_record)
 {
@@ -317,6 +326,11 @@ read_recording(const std::string &path, const std::function<void(const Record &)
 		case RecordType::MARK: rec.text.assign(payload.begin(), payload.end()); break;
 		case RecordType::BASE:
 			if (!take(rec.base)) {
+				continue;
+			}
+			break;
+		case RecordType::SHOWN:
+			if (!take(rec.shown)) {
 				continue;
 			}
 			break;

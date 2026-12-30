@@ -1568,7 +1568,8 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	tracking.store(valid && newPose.result == vr::TrackingResult_Running_OK, std::memory_order_relaxed);
 	pose_valid.store(valid, std::memory_order_relaxed);
 
-	const RoomFrame::Frames frames = room_frames(newPose);
+	xrt::auxiliary::fbt::Quat head_turn;
+	const RoomFrame::Frames frames = room_frames(newPose, head_turn);
 	if (ctx->body.active()) {
 		feed_estimation(newPose, frames);
 	}
@@ -1654,6 +1655,20 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	math_pose_transform(&room, &relation.pose, &relation.pose);
 	math_quat_rotate_vec3(&room.orientation, &relation.linear_velocity, &relation.linear_velocity);
 	math_quat_rotate_vec3(&room.orientation, &relation.angular_velocity, &relation.angular_velocity);
+
+	if (device_type == XRT_DEVICE_TYPE_HMD && head_turn.w() < 1) {
+		// Hold it straight, turning around the sensor.
+		const xrt_pose turn = to_xrt(head_turn, xrt::auxiliary::fbt::Vec3::Zero());
+		xrt_pose back;
+		xrt_vec3 arm;
+		math_pose_invert(&local, &back);
+		math_quat_rotate_vec3(&relation.pose.orientation, &back.position, &arm); // To the sensor.
+		xrt_vec3 turned_arm;
+		math_quat_rotate_vec3(&turn.orientation, &arm, &turned_arm);
+		relation.pose.position = m_vec3_add(relation.pose.position, m_vec3_sub(arm, turned_arm));
+		math_quat_rotate(&turn.orientation, &relation.pose.orientation, &relation.pose.orientation);
+		math_quat_rotate_vec3(&turn.orientation, &relation.angular_velocity, &relation.angular_velocity);
+	}
 
 	const int64_t ts = os_monotonic_get_ns() + time_s_to_ns(newPose.poseTimeOffset);
 
@@ -1747,7 +1762,7 @@ Device::apply_easing(xrt_space_relation &relation, int64_t ts) const
 }
 
 Device::RoomFrame::Frames
-Device::room_frames(const vr::DriverPose_t &newPose) const
+Device::room_frames(const vr::DriverPose_t &newPose, xrt::auxiliary::fbt::Quat &out_head) const
 {
 	using namespace xrt::auxiliary::fbt;
 	const vr::HmdQuaternion_t &r = newPose.qWorldFromDriverRotation;
@@ -1757,6 +1772,7 @@ Device::room_frames(const vr::DriverPose_t &newPose) const
 	const int dev = int(container_handle);
 
 	std::lock_guard lk(chaperone_mutex);
+	out_head = room_frame.head_turn();
 	if (!newPose.poseIsValid || !newPose.deviceIsConnected || !(std::abs(q.norm() - 1) < 0.01) || !p.allFinite()) {
 		return room_frame.current(dev);
 	}
@@ -1771,15 +1787,44 @@ Device::set_leveling(bool enabled)
 }
 
 Device::LevelStatus
-Device::advance_level(double now, const LevelUp &up, const LevelUp &here)
+Device::advance_level(double now,
+                      const LevelUp &up,
+                      const LevelUp &here,
+                      const std::optional<xrt::auxiliary::fbt::Vec3> &head)
 {
 	std::lock_guard lk(chaperone_mutex);
-	room_frame.advance(now, up, here);
+	room_frame.advance(now, up, here, head);
 	LevelStatus status = {room_frame.level(), room_frame.lean_deg(), room_frame.relevels(), {}};
 	if (room_frame.take_changed()) {
 		status.save = room_frame.saved();
 	}
 	return status;
+}
+
+std::optional<xrt::auxiliary::fbt::HeadSensor>
+Device::saved_head_sensor()
+{
+	std::lock_guard lk(chaperone_mutex);
+	return room_frame.saved().head;
+}
+
+void
+Device::save_head_sensor(const xrt::auxiliary::fbt::HeadSensor &sensor)
+{
+	std::lock_guard lk(chaperone_mutex);
+	room_frame.set_head_sensor(sensor);
+}
+
+void
+Device::shown_frame(xrt::auxiliary::fbt::Quat &out_q,
+                    xrt::auxiliary::fbt::Vec3 &out_p,
+                    xrt::auxiliary::fbt::Quat &out_head)
+{
+	std::lock_guard lk(chaperone_mutex);
+	out_q = xrt::auxiliary::fbt::Quat::Identity();
+	out_p = xrt::auxiliary::fbt::Vec3::Zero();
+	room_frame.steady_to_shown(out_q, out_p);
+	out_head = room_frame.head_turn();
 }
 
 bool

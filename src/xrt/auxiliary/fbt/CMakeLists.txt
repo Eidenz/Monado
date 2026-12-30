@@ -10,6 +10,8 @@ add_library(
 	aux_fbt STATIC
 	fbt_estimator.cpp
 	fbt_estimator.hpp
+	fbt_head.cpp
+	fbt_head.hpp
 	fbt_ins.cpp
 	fbt_ins.hpp
 	fbt_level.cpp

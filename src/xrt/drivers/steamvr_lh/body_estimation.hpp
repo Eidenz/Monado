@@ -146,7 +146,13 @@ private:
 	//! While the room is kept level.
 	std::unique_ptr<xrt::auxiliary::fbt::LevelSensor> level;
 	bool was_level{false};
+	bool was_headset{false};
 	int last_relevels{0};
+	std::string head_serial;
+	int64_t next_head_save_ns{0};
+	int64_t head_saved_ns{0};
+	double saved_unsure{1};
+	int64_t next_shown_record_ns{0};
 	struct RecordedBase
 	{
 		bool known{false};

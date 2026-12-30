@@ -33,6 +33,7 @@ enum class RecordType : uint16_t
 	ESTIMATE = 5, //!< What the live estimation answered.
 	MARK = 6,     //!< Free text.
 	BASE = 7,     //!< From where the driver tracks a device to its world, whenever it changes.
+	SHOWN = 8,    //!< From the recorded poses to what apps get, while the room is kept level.
 };
 
 #pragma pack(push, 1)
@@ -94,6 +95,13 @@ struct RecordBase
 	double q[4];
 	double p[3];
 };
+
+struct RecordShown
+{
+	float q[4];
+	float p[3];
+	float head_q[4]; //!< Turn of the headset on top.
+};
 #pragma pack(pop)
 
 /*!
@@ -142,6 +150,8 @@ public:
 	add_mark(int64_t arrival_ns, const std::string &text);
 	void
 	add_base(int64_t arrival_ns, int dev, const Quat &q, const Vec3 &p);
+	void
+	add_shown(int64_t arrival_ns, const Quat &q, const Vec3 &p, const Quat &head);
 
 private:
 	void
@@ -175,6 +185,7 @@ struct Record
 	ImuEvent imu;
 	Estimate estimate;
 	RecordBase base;
+	RecordShown shown;
 	std::string text;
 };
 

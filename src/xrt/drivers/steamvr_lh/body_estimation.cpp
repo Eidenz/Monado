@@ -394,8 +394,12 @@ BodyEstimation::follow_switches(int64_t now_ns)
 			for (int i = 0; i < kMaxDevices; i++) {
 				level->set_device(i, known[size_t(i)].kind);
 			}
+			known[kHmd] = {}; // Look at it again, with what is known from last time.
 			next_refresh_ns = 0;
 			was_level = false;
+			was_headset = false;
+			saved_unsure = 1;
+			head_saved_ns = now_ns;
 			u_room_level_set_state(U_ROOM_LEVEL_MEASURING, 0);
 		} else {
 			level.reset();
@@ -414,7 +418,8 @@ void
 BodyEstimation::keep_level(int64_t now_ns)
 {
 	level->tick(now_ns);
-	const Device::LevelStatus status = Device::advance_level(double(now_ns) * 1e-9, level->up(), level->up_here());
+	const Device::LevelStatus status =
+	    Device::advance_level(double(now_ns) * 1e-9, level->up(), level->up_here(), level->up_head());
 	u_room_level_set_state(status.level ? U_ROOM_LEVEL_LEVEL : U_ROOM_LEVEL_MEASURING, float(status.lean_deg));
 
 	char text[160];
@@ -437,6 +442,34 @@ BodyEstimation::keep_level(int64_t now_ns)
 	}
 	if (status.save && !save_room_level(*status.save)) {
 		BODY_WARN("Room level: can't save it for the next time");
+	}
+
+	const bool headset = level->up_head().has_value();
+	if (headset != was_headset) {
+		was_headset = headset;
+		std::snprintf(text, sizeof(text), "Room level: the headset %s",
+		              headset ? "keeps itself straight" : "follows the room");
+		say();
+	}
+	if (now_ns >= next_head_save_ns) {
+		next_head_save_ns = now_ns + 5 * U_TIME_1S_IN_NS;
+		const double unsure = level->head_unsure();
+		if (auto sensor = level->head_sensor();
+		    sensor && !head_serial.empty() &&
+		    (unsure < 0.75 * saved_unsure || now_ns > head_saved_ns + 600 * U_TIME_1S_IN_NS)) {
+			sensor->serial = head_serial;
+			Device::save_head_sensor(*sensor);
+			saved_unsure = unsure;
+			head_saved_ns = now_ns;
+		}
+	}
+	if (recording && now_ns >= next_shown_record_ns) {
+		next_shown_record_ns = now_ns + 20 * U_TIME_1MS_IN_NS;
+		Quat q;
+		Vec3 p;
+		Quat head;
+		Device::shown_frame(q, p, head);
+		recorder.add_shown(now_ns, q, p, head);
 	}
 }
 
@@ -527,6 +560,13 @@ BodyEstimation::refresh_devices(int64_t now_ns)
 			}
 			if (level) {
 				level->set_device(i, kind);
+				if (i == kHmd && dev != nullptr) {
+					head_serial = dev->serial;
+					if (const auto saved = Device::saved_head_sensor();
+					    saved && saved->serial == head_serial) {
+						level->restore_head(*saved);
+					}
+				}
 			}
 			if (recording && dev != nullptr) {
 				RecordDevice r = {};

@@ -647,6 +647,7 @@ struct LevelSession
 	double t{1000};
 	//! From the level world to the driver's.
 	std::function<Quat(int, double)> lean;
+	std::function<Track(int, double)> track;
 	std::array<Sensor, kMaxDevices> sensors{};
 
 	LevelSession()
@@ -668,7 +669,7 @@ struct LevelSession
 			for (int d : {kHmd, LEFT, RIGHT}) {
 				sensor.on_imu(sample(d, t, sensors[size_t(d)]));
 				if (i % 2 == 0) {
-					PoseEvent ev = pose(d, t, Track::OK);
+					PoseEvent ev = pose(d, t, track ? track(d, t) : Track::OK);
 					const Quat q = lean(d, t);
 					ev.q = q * ev.q;
 					ev.p = q * ev.p;
@@ -998,6 +999,128 @@ TEST_CASE("fbt estimates end up in the same room")
 	frame.steady_to_shown(q, p);
 	CHECK((p - (f.q * SPOTS[1] + f.p)).norm() < 1e-9);
 	CHECK(q.angularDistance(f.q) < 1e-7);
+}
+
+namespace {
+
+//! How far the headset's poses lean, as the driver has them, and with its own level on top.
+struct Sway
+{
+	double before{0};
+	double after{0};
+	double worst{0};
+	double fastest{0}; //!< Degrees per second.
+};
+
+//! Keeps a room level that leans differently for the headset all the time.
+Sway
+watch_head(LevelSession &s, RoomFrame &frame, double seconds)
+{
+	Sway sway;
+	Quat last = frame.head_turn();
+	for (int i = 0; i < int(seconds * 50); i++) {
+		s.run(0.02);
+		frame.advance(s.t, s.sensor.up(), s.sensor.up_here(), s.sensor.up_head());
+		const Quat wrong = frame.steady_turn() * s.lean(kHmd, s.t);
+		sway.before = std::max(sway.before, degrees_between(wrong * Vec3::UnitY(), Vec3::UnitY()));
+		const double off = degrees_between(frame.head_turn() * wrong * Vec3::UnitY(), Vec3::UnitY());
+		sway.after += off * off;
+		sway.worst = std::max(sway.worst, off);
+		sway.fastest = std::max(sway.fastest, last.angularDistance(frame.head_turn()) * 180 / M_PI / 0.02);
+		last = frame.head_turn();
+	}
+	sway.after = std::sqrt(sway.after / (seconds * 50));
+	return sway;
+}
+
+//! Two stations that don't agree, taking turns.
+Quat
+taking_turns(int dev, double t)
+{
+	const Quat one = turn(2.9 * M_PI / 180, Vec3(1, 0, -0.3));
+	const double other = dev == kHmd ? 0.5 + 0.5 * std::tanh(3 * std::sin(0.4 * t) - 1.5) : 0;
+	return turn(other * 2.2 * M_PI / 180, Vec3(0.3, 0, 1)) * one;
+}
+
+} // namespace
+
+TEST_CASE("fbt headset stays straight between two stations")
+{
+	LevelSession s;
+	s.lean = taking_turns;
+	// Never mounted quite straight.
+	s.sensors[kHmd].axes = s.sensors[kHmd].axes * turn(0.035, Vec3(1, -1, 0.3)).toRotationMatrix();
+	RoomFrame frame;
+	frame.set_room("1", Quat::Identity(), Vec3::Zero(), false);
+	frame.set_enabled(true);
+
+	watch_head(s, frame, 150);
+	const Sway sway = watch_head(s, frame, 60);
+	CHECK(sway.before > 1.5);
+	CHECK(sway.after < 0.2);
+	CHECK(sway.worst < 0.6);
+	CHECK(sway.fastest < 5.1);
+
+	SECTION("lost for a while")
+	{
+		s.track = [](int dev, double) { return dev == kHmd ? Track::DEGRADED : Track::OK; };
+		watch_head(s, frame, 5);
+		s.track = nullptr;
+		CHECK(watch_head(s, frame, 30).worst < 0.8);
+	}
+	SECTION("switched off")
+	{
+		frame.set_enabled(false);
+		CHECK(frame.head_turn().angularDistance(Quat::Identity()) == 0);
+	}
+	SECTION("no more samples")
+	{
+		s.sensor.clear();
+		const Quat last = frame.head_turn();
+		frame.advance(s.t += 0.02, std::nullopt, std::nullopt, std::nullopt);
+		CHECK(last.angularDistance(frame.head_turn()) < 0.001); // Not all at once.
+		for (int i = 0; i < 300; i++) {
+			frame.advance(s.t += 0.02, std::nullopt, std::nullopt, std::nullopt);
+		}
+		CHECK(frame.head_turn().angularDistance(Quat::Identity()) == 0);
+	}
+	SECTION("next evening")
+	{
+		const std::optional<HeadSensor> sensor = s.sensor.head_sensor();
+		REQUIRE(sensor.has_value());
+		LevelSession next;
+		next.lean = taking_turns;
+		next.sensors = s.sensors;
+		next.sensor.restore_head(*sensor);
+		RoomFrame other;
+		other.set_room("1", Quat::Identity(), Vec3::Zero(), false);
+		other.set_enabled(true);
+		watch_head(next, other, 25);
+		const Sway early = watch_head(next, other, 30);
+		CHECK(early.before > 1.9);
+		CHECK(early.after < 0.45);
+		CHECK(early.worst < 0.8);
+	}
+}
+
+TEST_CASE("fbt headset level doesn't make anything up")
+{
+	// Stations that agree, nothing to do.
+	LevelSession s;
+	s.lean = [](int, double) { return turn(2.9 * M_PI / 180, Vec3(1, 0, -0.3)); };
+	RoomFrame frame;
+	frame.set_room("1", Quat::Identity(), Vec3::Zero(), false);
+	frame.set_enabled(true);
+	watch_head(s, frame, 150);
+	const Sway sway = watch_head(s, frame, 60);
+	CHECK(sway.worst < 0.35);
+	CHECK(frame.head_turn().angularDistance(Quat::Identity()) * 180 / M_PI < 0.35);
+	// Something is badly wrong. Better leave it.
+	const Vec3 up = frame.steady_turn().conjugate() * (turn(0.4, Vec3::UnitX()) * Vec3::UnitY());
+	for (int i = 0; i < 300; i++) {
+		frame.advance(s.t += 0.02, std::nullopt, std::nullopt, up);
+	}
+	CHECK(frame.head_turn().angularDistance(Quat::Identity()) == 0);
 }
 
 TEST_CASE("fbt levels where the user is")

@@ -48,6 +48,10 @@ LevelSensor::set_device(int dev, Kind kind)
 		devices[size_t(dev)] = {};
 		devices[size_t(dev)].kind = kind;
 		tuner.drop_device(dev);
+		if (dev == kHmd) {
+			head = HeadLevel(config.head);
+			head_known_s = 0;
+		}
 	}
 }
 
@@ -60,6 +64,7 @@ LevelSensor::clear()
 		d.kind = kind;
 	}
 	tuner.clear();
+	head.reset();
 	first = 0;
 	next_tune = 0;
 	overall.reset();
@@ -76,6 +81,25 @@ LevelSensor::sources() const
 	return n;
 }
 
+std::optional<HeadSensor>
+LevelSensor::head_sensor() const
+{
+	return head.up() && head_known_s > config.head_save_s ? std::optional(head.sensor()) : std::nullopt;
+}
+
+double
+LevelSensor::head_unsure() const
+{
+	const HeadSensor s = head.sensor();
+	return std::max(s.gyro.unsure, s.accel.unsure);
+}
+
+void
+LevelSensor::restore_head(const HeadSensor &sensor)
+{
+	head.restore(sensor);
+}
+
 void
 LevelSensor::on_imu(const ImuEvent &ev)
 {
@@ -85,6 +109,11 @@ LevelSensor::on_imu(const ImuEvent &ev)
 	Device &d = devices[size_t(ev.dev)];
 	if (const std::optional<double> t = d.clock.map(ev.sample_time, seconds(ev.arrival_ns))) {
 		d.calibration.add_imu(*t, ev.acc, ev.gyr);
+		if (ev.dev == kHmd && d.imu.valid) {
+			head.guess_delay(d.imu.delay_s);
+			head.imu(*t, d.imu.accel_scale * (d.imu.axes * ev.acc),
+			         d.imu.gyro_scale * (d.imu.axes * ev.gyr));
+		}
 	}
 }
 
@@ -96,6 +125,11 @@ LevelSensor::on_pose(const PoseEvent &ev)
 	}
 	Device &d = devices[size_t(ev.dev)];
 	const double now = seconds(ev.arrival_ns);
+	if (ev.dev == kHmd && ev.track >= Track::DEGRADED && d.imu.valid) {
+		// Right after it was found again as well, that is when it is off the most.
+		head.pose(seconds(ev.t_ns), ev.q, ev.p, ev.track == Track::OK,
+		          overall ? overall->dir : Vec3(Vec3::UnitY()));
+	}
 	if (ev.track != Track::OK) {
 		d.ok = false;
 		d.calibration.gap();
@@ -136,6 +170,9 @@ LevelSensor::tick(int64_t now_ns)
 				}
 			}
 		}
+		if (i == kHmd && head.up()) {
+			head_known_s += std::clamp(now - last_tick, 0.0, 0.1);
+		}
 		const double w = config.tuning.window_s;
 		if (d.imu.valid && now >= d.next_window && now - d.last_ok < 0.05 &&
 		    now - d.ok_since > config.settle_s + w + 0.1) {
@@ -149,6 +186,8 @@ LevelSensor::tick(int64_t now_ns)
 			}
 		}
 	}
+
+	last_tick = now;
 
 	if (first == 0 || now < next_tune) {
 		return;
@@ -221,6 +260,9 @@ RoomFrame::reset()
 	here_since = 0;
 	last_advance = 0;
 	remembered = false;
+	head_off.setZero();
+	head_share = 0;
+	head_q = Quat::Identity();
 }
 
 bool
@@ -363,13 +405,42 @@ RoomFrame::current(int dev) const
 }
 
 void
-RoomFrame::advance(double now, const std::optional<LevelSensor::Up> &up, const std::optional<LevelSensor::Up> &here)
+RoomFrame::straighten_head(double dt, const std::optional<Vec3> &head)
+{
+	std::optional<Vec3> want;
+	if (head) {
+		const Vec3 r = quat_log(Quat::FromTwoVectors(steady_turn() * *head, Vec3::UnitY()));
+		if (r.norm() * kDeg < config.head_max_deg) {
+			want = r;
+		}
+	}
+	if (want) {
+		if (head_share == 0) {
+			head_off = *want; // Not seen by anybody yet.
+		}
+		const Vec3 left = *want - head_off;
+		const double step = config.head_deg_s / kDeg * dt;
+		head_off += left.norm() > step ? Vec3(left * (step / left.norm())) : left;
+	}
+	head_share = std::clamp(head_share + (want ? dt : -dt) / config.head_blend_s, 0.0, 1.0);
+	const double smooth = head_share * head_share * (3 - 2 * head_share);
+	head_q = quat_exp(smooth * head_off);
+}
+
+void
+RoomFrame::advance(double now,
+                   const std::optional<LevelSensor::Up> &up,
+                   const std::optional<LevelSensor::Up> &around,
+                   const std::optional<Vec3> &head)
 {
 	const double dt = last_advance > 0 ? std::clamp(now - last_advance, 0.0, 0.1) : 0;
 	last_advance = now;
 	if (!on) {
 		return;
 	}
+	straighten_head(dt, head);
+	// The headset looks after itself, no need to move everything else with it.
+	const std::optional<LevelSensor::Up> here = head_share > 0 ? up : around;
 
 	// Both are measured with the room setup on top.
 	const Quat back = room_q.conjugate();

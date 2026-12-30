@@ -96,6 +96,27 @@ load_room_level()
 				out.stations.push_back(station);
 			}
 		}
+		const JSONNode head = root["headset"];
+		double m[9];
+		HeadSensor h;
+		if (!head.isInvalid() && read_numbers(head["gyro"], m, 9) && read_numbers(head["gyro_offset"], p, 3)) {
+			h.gyro.axes = Eigen::Map<const Mat3>(m); // Column by column.
+			h.gyro.offset = Vec3(p[0], p[1], p[2]);
+			h.gyro.unsure = head["gyro_unsure"].asDouble(1);
+			h.serial = head["serial"].asString();
+			if (read_numbers(head["accel"], m, 9) && read_numbers(head["accel_offset"], p, 3)) {
+				h.accel.axes = Eigen::Map<const Mat3>(m);
+				h.accel.offset = Vec3(p[0], p[1], p[2]);
+				h.accel.unsure = head["accel_unsure"].asDouble(1);
+				h.delay = head["delay"].asDouble(1);
+				// Anything else isn't a sensor anybody would sell.
+				if (h.gyro.axes.cwiseAbs().maxCoeff() < 0.15 && h.gyro.offset.norm() < 0.3 &&
+				    h.accel.axes.cwiseAbs().maxCoeff() < 0.15 && h.accel.offset.norm() < 2 &&
+				    std::abs(h.delay) < 0.05) {
+					out.head = h;
+				}
+			}
+		}
 	} catch (const std::exception &) {
 		// Broken, it will be measured again.
 		const bool enabled = out.enabled;
@@ -133,7 +154,33 @@ save_room_level(const SavedLevel &saved)
 		vec(s.up);
 		o << ", \"sessions\": " << s.sessions << "}";
 	}
-	o << "\n\t]\n}\n";
+	o << "\n\t]";
+	if (saved.head) {
+		const HeadSensor &h = *saved.head;
+		auto matrix = [&o](const Mat3 &m) {
+			for (int i = 0; i < 9; i++) {
+				o << (i > 0 ? ", " : "[") << m.data()[i];
+			}
+			o << "]";
+		};
+		o << ",\n\t\"headset\": {\n\t\t\"serial\": \"";
+		for (const char c : h.serial) {
+			if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '_') {
+				o << c;
+			}
+		}
+		o << "\",\n\t\t\"gyro\": ";
+		matrix(h.gyro.axes);
+		o << ",\n\t\t\"gyro_offset\": ";
+		vec(h.gyro.offset);
+		o << ",\n\t\t\"gyro_unsure\": " << h.gyro.unsure << ",\n\t\t\"accel\": ";
+		matrix(h.accel.axes);
+		o << ",\n\t\t\"accel_offset\": ";
+		vec(h.accel.offset);
+		o << ",\n\t\t\"accel_unsure\": " << h.accel.unsure << ",\n\t\t\"delay\": " << h.delay;
+		o << "\n\t}";
+	}
+	o << "\n}\n";
 
 	const std::filesystem::path path = level_file();
 	std::filesystem::path tmp = path;

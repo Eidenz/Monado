@@ -174,7 +174,22 @@ public:
 	};
 	//! Run regularly with what was measured, see @ref RoomFrame::advance.
 	static LevelStatus
-	advance_level(double now, const LevelUp &up, const LevelUp &here);
+	advance_level(double now,
+	              const LevelUp &up,
+	              const LevelUp &here,
+	              const std::optional<xrt::auxiliary::fbt::Vec3> &head = std::nullopt);
+
+	//! What is known about the headset's motion sensor from last time, and what to know next time.
+	static std::optional<xrt::auxiliary::fbt::HeadSensor>
+	saved_head_sensor();
+	static void
+	save_head_sensor(const xrt::auxiliary::fbt::HeadSensor &sensor);
+
+	//! From what @ref feed_estimation passes on to what apps get.
+	static void
+	shown_frame(xrt::auxiliary::fbt::Quat &out_q,
+	            xrt::auxiliary::fbt::Vec3 &out_p,
+	            xrt::auxiliary::fbt::Quat &out_head);
 
 	//! See @ref RoomFrame::base.
 	static bool
@@ -278,8 +293,9 @@ private:
 	mutable int64_t held_back_since{0};
 
 	//! How a pose of this device gets from the driver's world to the room.
+	//! @param out_head  A turn on top, around the sensor, for the headset only.
 	RoomFrame::Frames
-	room_frames(const vr::DriverPose_t &newPose) const;
+	room_frames(const vr::DriverPose_t &newPose, xrt::auxiliary::fbt::Quat &out_head) const;
 
 	//! Pass a pose on to the estimation.
 	void
