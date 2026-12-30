@@ -863,7 +863,7 @@ Device::get_pose(uint64_t at_timestamp_ns, xrt_space_relation *out_relation)
 	// released if the mode changed since; cheap no-op while it's live.
 	// Not while the estimation serves the poses, or is about to.
 	if (!pose_valid.load(std::memory_order_relaxed) && !estimated.load(std::memory_order_relaxed) &&
-	    !(estimation_armed.load(std::memory_order_relaxed) && connected.load(std::memory_order_relaxed))) {
+	    !estimation_armed.load(std::memory_order_relaxed)) {
 		sync_dark_pose();
 	}
 	m_relation_history_get(this->relation_hist, at_timestamp_ns, out_relation);
@@ -1540,10 +1540,11 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	if (ctx->body.active()) {
 		feed_estimation(newPose);
 	}
-	if (estimated.load(std::memory_order_relaxed) && newPose.deviceIsConnected) {
+	// Disconnected ones as well, the body in front of it blocks the radio too.
+	if (estimated.load(std::memory_order_relaxed)) {
 		return;
 	}
-	if (estimation_armed.load(std::memory_order_relaxed) && newPose.deviceIsConnected &&
+	if (estimation_armed.load(std::memory_order_relaxed) &&
 	    (!valid || newPose.result != vr::TrackingResult_Running_OK)) {
 		// The estimation picks up within a few milliseconds. Until then the
 		// last pose and its velocity say more than what the driver has now.
@@ -1650,22 +1651,71 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 		}
 		held_back_since = 0;
 	}
-	if (easing_active) {
-		using namespace xrt::auxiliary::fbt;
-		// The easing is about the sensor, the pose is where the device's origin is.
-		Quat q(relation.pose.orientation.w, relation.pose.orientation.x, relation.pose.orientation.y,
-		       relation.pose.orientation.z);
-		Vec3 p(relation.pose.position.x, relation.pose.position.y, relation.pose.position.z);
-		Vec3 v(relation.linear_velocity.x, relation.linear_velocity.y, relation.linear_velocity.z);
-		easing_active = easing.apply(ts, q, p, v);
-		relation.pose.orientation = {float(q.x()), float(q.y()), float(q.z()), float(q.w())};
-		relation.pose.position = {float(p.x()), float(p.y()), float(p.z())};
-		relation.linear_velocity = {float(v.x()), float(v.y()), float(v.z())};
+	if (ease_jumps.load(std::memory_order_relaxed)) {
+		// The driver corrects itself by centimeters from one pose to the next,
+		// mostly right after it found a tracker again. No body moves like that.
+		const xrt_space_relation next = relation;
+		const float dt = time_ns_to_s(ts - tracked_ts);
+		if (tracked_ts != 0 && dt > 0 && dt < 0.05f) {
+			ease_from(tracked, tracked_ts, next, ts, 0.01f + 40.f * dt * dt);
+		}
+		tracked = next;
+		tracked_ts = ts;
 	}
+	apply_easing(relation, ts);
 	m_relation_history_push(relation_hist, &relation, ts);
 	last_good = relation;
 	has_last_good = true;
 	history_tail = HistoryTail::LIVE;
+}
+
+void
+Device::ease_from(const xrt_space_relation &before,
+                  int64_t before_ts,
+                  const xrt_space_relation &now,
+                  int64_t now_ts,
+                  float limit) const
+{
+	using namespace xrt::auxiliary::fbt;
+	const double dt = std::clamp(double(now_ts - before_ts) * 1e-9, 0.0, 0.06);
+	auto vec = [](const xrt_vec3 &v) { return Vec3(v.x, v.y, v.z); };
+	auto quat = [](const xrt_quat &q) { return Quat(q.w, q.x, q.y, q.z); };
+
+	const Vec3 off = vec(before.pose.position) + dt * vec(before.linear_velocity) - vec(now.pose.position);
+	if (!(off.norm() > limit) || off.norm() > 1.0) {
+		return; // Moves like it should, or was put somewhere else altogether.
+	}
+	const Quat turned = quat_exp(dt * vec(before.angular_velocity)) * quat(before.pose.orientation);
+
+	Handover next;
+	next.start_ns = now_ts;
+	next.dp = off;
+	next.dq = (turned * quat(now.pose.orientation).conjugate()).normalized();
+	if (easing_active) {
+		// On top of what is left of the last one.
+		Vec3 v = Vec3::Zero();
+		easing_active = easing.apply(now_ts, next.dq, next.dp, v);
+	}
+	next.duration_s = std::clamp(next.dp.norm() / 0.3, 0.15, 0.5);
+	easing = next;
+	easing_active = true;
+}
+
+void
+Device::apply_easing(xrt_space_relation &relation, int64_t ts) const
+{
+	using namespace xrt::auxiliary::fbt;
+	if (!easing_active) {
+		return;
+	}
+	Quat q(relation.pose.orientation.w, relation.pose.orientation.x, relation.pose.orientation.y,
+	       relation.pose.orientation.z);
+	Vec3 p(relation.pose.position.x, relation.pose.position.y, relation.pose.position.z);
+	Vec3 v(relation.linear_velocity.x, relation.linear_velocity.y, relation.linear_velocity.z);
+	easing_active = easing.apply(ts, q, p, v);
+	relation.pose.orientation = {float(q.x()), float(q.y()), float(q.z()), float(q.w())};
+	relation.pose.position = {float(p.x()), float(p.y()), float(p.z())};
+	relation.linear_velocity = {float(v.x()), float(v.y()), float(v.z())};
 }
 
 void
@@ -1748,14 +1798,21 @@ Device::push_estimate(const xrt::auxiliary::fbt::Estimate &est)
 	math_vec3_accum(&tangential, &relation.linear_velocity);
 	math_pose_transform(&sensor, &sensor_offset, &relation.pose);
 
-	estimated.store(true, std::memory_order_relaxed);
-	easing_active = false;
-
 	int64_t latest_ts = 0;
 	xrt_space_relation latest = {};
-	if (m_relation_history_get_latest(relation_hist, &latest_ts, &latest) && est.t_ns <= latest_ts) {
+	const bool have_latest = m_relation_history_get_latest(relation_hist, &latest_ts, &latest);
+	if (!estimated.exchange(true, std::memory_order_relaxed)) {
+		// Go on from what apps saw last.
+		easing_active = false;
+		if (have_latest && (latest.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) != 0) {
+			ease_from(latest, latest_ts, relation, est.t_ns, 0.002f);
+		}
+	}
+	tracked_ts = 0;
+	if (have_latest && est.t_ns <= latest_ts) {
 		return;
 	}
+	apply_easing(relation, est.t_ns);
 	m_relation_history_push(relation_hist, &relation, est.t_ns);
 	// If it powers off while hidden, this is the pose to hold.
 	last_good = relation;
@@ -1770,9 +1827,17 @@ Device::end_estimate(const xrt::auxiliary::fbt::Handover &handover)
 		return;
 	}
 	std::lock_guard lk(dark_mutex);
+	xrt::auxiliary::fbt::Vec3 left = xrt::auxiliary::fbt::Vec3::Zero();
+	if (easing_active) {
+		// Seen again before the estimate was fully eased in.
+		xrt::auxiliary::fbt::Quat q = xrt::auxiliary::fbt::Quat::Identity();
+		xrt::auxiliary::fbt::Vec3 v = left;
+		easing.apply(handover.start_ns, q, left, v);
+	}
 	easing = handover;
 	easing_active = handover.duration_s > 0;
 	if (easing_active) {
+		easing.dp += left;
 		// Worked out for the sensor. The two only differ by the easing's own
 		// rotation of the offset, which is tiny but would show as a jump.
 		xrt_quat to_sensor;

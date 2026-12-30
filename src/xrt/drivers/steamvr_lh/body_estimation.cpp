@@ -480,6 +480,7 @@ BodyEstimation::hand_out(int64_t now_ns)
 		}
 		dev->estimation_armed.store(enabled && (standing_in || est.state == State::READY),
 		                            std::memory_order_relaxed);
+		dev->ease_jumps.store(enabled, std::memory_order_relaxed);
 		dev->jump_guard.store(enabled && config.guard && est.state == State::READY ? float(config.guard_jump_m) : 0.f,
 		                      std::memory_order_relaxed);
 		u_tracker_estimation_set_state(dev, enabled ? u_tracker_estimation_state(est.state)
@@ -514,6 +515,7 @@ BodyEstimation::log_status(int64_t now_ns)
 		return;
 	}
 	next_status_ns = now_ns + 30 * U_TIME_1S_IN_NS;
+	BODY_INFO("Tracker estimation: the room setup leans over by %.1f degrees", estimator->room_tilt_deg());
 
 	for (int i = 1; i < kMaxDevices; i++) {
 		if (known[size_t(i)].kind != Kind::TRACKER) {

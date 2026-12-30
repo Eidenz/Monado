@@ -104,6 +104,8 @@ public:
 	std::atomic<bool> estimation_armed{false};
 	//! Distance a pose may jump without the estimation having a look first, 0 for any.
 	std::atomic<float> jump_guard{0};
+	//! Smooth over the driver correcting itself from one pose to the next.
+	std::atomic<bool> ease_jumps{false};
 
 	virtual ~Device();
 
@@ -200,6 +202,20 @@ protected:
 private:
 	vr::ITrackedDeviceServerDriver *driver;
 
+	/*!
+	 * Ease over from where a pose was heading to the one now, if they are
+	 * further apart than the limit. Call with @ref dark_mutex held.
+	 */
+	void
+	ease_from(const xrt_space_relation &before,
+	          int64_t before_ts,
+	          const xrt_space_relation &now,
+	          int64_t now_ts,
+	          float limit) const;
+	//! Call with @ref dark_mutex held.
+	void
+	apply_easing(xrt_space_relation &relation, int64_t ts) const;
+
 	/*
 	 * What the relation history holds while the device is dark: its last good
 	 * pose (held) or an untracked entry (released). Kept in step with
@@ -226,6 +242,9 @@ private:
 	//! Easing from the last estimate to the driver's poses (`dark_mutex`).
 	mutable xrt::auxiliary::fbt::Handover easing{};
 	mutable bool easing_active{false};
+	//! The newest tracked pose before any easing.
+	mutable xrt_space_relation tracked{};
+	mutable int64_t tracked_ts{0};
 	//! See @ref sensor_to_device (`dark_mutex`).
 	mutable xrt_pose sensor_offset = XRT_POSE_IDENTITY;
 	//! Since when a jumped pose is held back (`dark_mutex`).
