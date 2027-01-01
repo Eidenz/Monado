@@ -141,7 +141,41 @@ pose. It now watches both files while running and re-applies the room setup when
 either changes, so a floor calibration written while Monado runs takes effect at
 once.
 
-> **AI usage:** The UDCAP, hotplug, in-headset screenshot, finger-frame gesture and controller-freeze, hold-pose, tracking-state, device-pose and room-setup-reload additions in this fork were developed with AI assistance (Anthropic's Claude), under human direction, testing, and review. Upstream Monado is unaffected.
+### Hidden body trackers
+
+A body tracker that no base station can see normally freezes or drifts away. With
+the estimation on, it keeps following the body instead: by its own motion sensor,
+and by what was learned about how the trackers move together. That works within
+seconds, also when the body blocks the tracker's radio, and is remembered from one
+session to the next (`~/.local/state/monado/body-memory.bin`). Lighthouse tracking
+only, off by default (Monadeck switches it on).
+
+```bash
+monado-ctl --tracker-estimation=on    # follow the body
+monado-ctl --tracker-estimation=off   # leave it to the driver (default)
+```
+
+libmonado (1.12): `mnd_root_set_tracker_estimation`, and
+`mnd_root_get_device_estimation_state` to tell estimated trackers from seen ones.
+The startup default comes from `XRT_TRACKER_ESTIMATION`.
+
+### Room level
+
+The Lighthouse driver takes one base station's word for what is up, and only knows
+roughly how the stations hang towards each other. The room can lean by a few
+degrees, by another amount every time, and the view sways as other stations take
+over. With this on, up is where the motion sensors feel gravity. Lighthouse
+tracking only, off by default, and remembered by the service.
+
+```bash
+monado-ctl --room-leveling=on
+monado-ctl --room-leveling=off        # leave it to the driver (default)
+```
+
+libmonado (1.12): `mnd_root_set_room_leveling` / `mnd_root_get_room_leveling`. A
+room setup made while it's on is stored for the level room.
+
+> **AI usage:** The UDCAP, hotplug, in-headset screenshot, finger-frame gesture and controller-freeze, hold-pose, tracking-state, device-pose, room-setup-reload, hidden-tracker and room-level additions in this fork were developed with AI assistance (Anthropic's Claude), under human direction, testing, and review. Upstream Monado is unaffected.
 
 ---
 
